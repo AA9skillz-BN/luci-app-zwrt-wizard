@@ -1,0 +1,17 @@
+{
+	"luci-app-zwrt-wizard": {
+		"description": "Grant access to ZWRT Quick Setup Wizard",
+		"read": {
+			"ubus": {
+				"luci.zwrt_wizard": [ "status" ]
+			},
+			"uci": [ "network", "wireless", "dhcp", "zwrt_wizard" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.zwrt_wizard": [ "apply_safe", "mark_done" ]
+			},
+			"uci": [ "network", "wireless", "dhcp", "zwrt_wizard" ]
+		}
+	}
+}

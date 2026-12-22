@@ -1,0 +1,3 @@
+config wizard 'main'
+	option completed '0'
+	option auto_prompt '1'
