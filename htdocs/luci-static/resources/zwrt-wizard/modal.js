@@ -150,8 +150,8 @@ function computeTopologyModel(orig, draft) {
 	}
 
 	var hostname = String((d ? d.hostname : sysO.hostname) || 'ZWRT');
-	var lanIp = String((d ? d.lan_ip : lanO.ipaddr) || '192.168.1.1');
-	var lanMask = String((d ? d.lan_mask : lanO.netmask) || '255.255.255.0');
+	var lanIp = (d && d.lan_ip != null) ? String(d.lan_ip) : String(lanO.ipaddr || '192.168.1.1');
+	var lanMask = (d && d.lan_mask != null) ? String(d.lan_mask) : String(lanO.netmask || '255.255.255.0');
 	var lanIpValid = validIpv4(lanIp);
 	var dhcpEnabled = d ? !!d.lan_dhcp : (lanO.dhcp_enabled !== false);
 	var lanChanged = !!(d && (lanIp !== lanO.ipaddr || lanMask !== lanO.netmask || dhcpEnabled !== (lanO.dhcp_enabled !== false)));
@@ -290,7 +290,7 @@ function renderTopologySvg(model) {
 	// Center Router Core (x=240, w=200)
 	var rt = m.router;
 	var hwStr = rt.hwTags.length ? rt.hwTags.join(' · ') : rt.model;
-	var rtIpStr = rt.lanIpValid ? ('管理 ' + rt.lanIp) : ('⚠ ' + rt.lanIp);
+	var rtIpStr = rt.lanIpValid ? ('管理 ' + rt.lanIp) : ('⚠ ' + (rt.lanIp || '未填管理 IP'));
 	nodes += '<g class="zwz-topo-node is-core' + (rt.changed ? ' is-chg' : '') + (!rt.lanIpValid ? ' is-warn' : '') + '">' +
 		'<rect x="240" y="' + rBoxY.toFixed(1) + '" width="200" height="' + rBoxH + '" rx="12" class="zwz-topo-box is-core"/>' +
 		'<svg x="250" y="' + (rBoxY + 8).toFixed(1) + '" width="180" height="' + (rBoxH - 16) + '" overflow="hidden">' +

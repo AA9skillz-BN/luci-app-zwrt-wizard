@@ -286,6 +286,13 @@ const manyWifi = Object.assign({{}}, orig, {{
 const manyM = mod.computeTopologyModel(manyWifi, null);
 assert.ok(manyM.downlinks.some(d => d.label.includes('+2 个无线接口')));
 assert.ok(!mod.renderTopologySvg(manyM).includes('NaN'));
+
+// 6) Final review fix (Important #8): clearing lan_ip completely ("") must NOT fall back to 192.168.1.1
+const emptyIpDraft = Object.assign({{}}, draft, {{ lan_ip: '' }});
+const emptyIpM = mod.computeTopologyModel(orig, emptyIpDraft);
+assert.strictEqual(emptyIpM.router.lanIp, '');
+assert.strictEqual(emptyIpM.router.lanIpValid, false);
+assert.ok(mod.renderTopologySvg(emptyIpM).includes('⚠'));
 console.log('wizard-viz-ok');
 """
         res = subprocess.run([NODE, "-e", script], capture_output=True, text=True)
