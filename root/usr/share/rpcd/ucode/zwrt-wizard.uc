@@ -143,7 +143,7 @@ function collectStatus() {
 
 	return {
 		ok: true,
-		version: '1.0.0',
+		version: '1.1.0',
 		completed,
 		auto_prompt,
 		system: { board_name, model, hostname, zonename, timezone, build_tag },

@@ -19,7 +19,7 @@ class ZwrtWizardTests(unittest.TestCase):
     def test_package_layout_contracts_and_syntax(self):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertIn("PKG_NAME:=luci-app-zwrt-wizard", makefile)
-        self.assertIn("PKG_VERSION:=1.0.0", makefile)
+        self.assertIn("PKG_VERSION:=1.1.0", makefile)
         self.assertIn("PKGARCH:=all", makefile)
         self.assertNotIn("$$f", makefile)
 
@@ -27,6 +27,8 @@ class ZwrtWizardTests(unittest.TestCase):
         clean_css = re.sub(r"/\*[\s\S]*?\*/", "", css)
         self.assertEqual(clean_css.count("{"), clean_css.count("}"))
         self.assertIn(':root[data-theme="dark"] .zwz-shell', css)
+        self.assertIn("prefers-reduced-motion: reduce", css)
+        self.assertIn('html[data-aurora-motion="off"]', css)
 
         menu = json.loads((ROOT / "root/usr/share/luci/menu.d/luci-app-zwrt-wizard.json").read_text(encoding="utf-8"))
         self.assertEqual(menu["admin/system/zwrt-wizard"]["action"]["path"], "zwrt-wizard/launcher")
@@ -39,10 +41,16 @@ class ZwrtWizardTests(unittest.TestCase):
         self.assertIn("'require baseclass'", modal_js)
         self.assertIn("ui.changes.apply(true)", modal_js)
         self.assertIn("zwrt:open-wizard", modal_js)
+        self.assertIn("computeTopologyModel", modal_js)
+
+        launcher_js = (ROOT / "htdocs/luci-static/resources/view/zwrt-wizard/launcher.js").read_text(encoding="utf-8")
+        self.assertIn("computeTopologyModel", launcher_js)
+        self.assertIn("renderTopologySvg", launcher_js)
 
         uc = (ROOT / "root/usr/share/rpcd/ucode/zwrt-wizard.uc").read_text(encoding="utf-8")
         self.assertNotIn("(?:", uc)
         self.assertNotIn("/\\x00/", uc)
+        self.assertIn("version: '1.1.0'", uc)
 
         if NODE:
             for rel in (
@@ -174,6 +182,7 @@ print(sprintf('%J\\n', {{ st, bad, ok, after }}));
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
             out = json.loads(res.stdout)
             self.assertTrue(out["st"]["ok"])
+            self.assertEqual(out["st"]["version"], "1.1.0")
             self.assertFalse(out["st"]["completed"])
             self.assertNotIn("key", out["st"]["wifi"][0], "must never return plaintext wifi key")
             self.assertTrue(out["st"]["wifi"][0]["has_key"])
@@ -186,6 +195,102 @@ print(sprintf('%J\\n', {{ st, bad, ok, after }}));
             self.assertIn("fan", out["ok"]["applied"])
             self.assertTrue(out["after"]["completed"])
             self.assertEqual(out["after"]["system"]["hostname"], "ZWRT-Pro")
+
+    @unittest.skipUnless(NODE, "node required")
+    def test_v110_js_step_rail_and_live_topology_preview(self):
+        js_path = (ROOT / "htdocs/luci-static/resources/zwrt-wizard/modal.js").as_posix()
+        script = f"""
+const fs = require('fs');
+const assert = require('assert');
+const src = fs.readFileSync({json.dumps(js_path)}, 'utf8').replace(/^'require .*';$/gm, '');
+const baseclass = {{ extend: (obj) => obj }};
+const uci = {{ load: () => Promise.resolve(), set: () => {{}}, save: () => Promise.resolve() }};
+const rpc = {{ declare: () => () => Promise.resolve({{}}) }};
+const ui = {{ changes: {{ apply: () => Promise.resolve() }} }};
+const L = {{ resource: (p) => p }};
+const E = () => ({{}});
+const mod = new Function('baseclass', 'uci', 'rpc', 'ui', 'L', 'E', src)(baseclass, uci, rpc, ui, L, E);
+
+assert.strictEqual(typeof mod.escHtml, 'function');
+assert.strictEqual(typeof mod.buildStepRailSvg, 'function');
+assert.strictEqual(typeof mod.computeTopologyModel, 'function');
+assert.strictEqual(typeof mod.renderTopologySvg, 'function');
+
+// 1) 6-step SVG connector rail
+const railSvg = mod.buildStepRailSvg(3, 6);
+assert.ok(railSvg.includes('<svg') && !railSvg.includes('NaN'));
+assert.strictEqual((railSvg.match(/✓/g) || []).length, 3);
+
+const orig = {{
+  system: {{ hostname: 'AP3000M', model: 'AirPi AP3000M', zonename: 'Asia/Shanghai', timezone: 'CST-8' }},
+  lan: {{ ipaddr: '192.168.10.1', netmask: '255.255.255.0', dhcp_enabled: true }},
+  wan: {{ proto: 'dhcp', username: '', has_password: false, ipaddr: '', netmask: '255.255.255.0', gateway: '' }},
+  wifi: [
+    {{ section: 'ap1', device: 'radio1', band: '5 GHz', ssid: 'ZWRT-5G', has_key: true, hidden: false, disabled: false }},
+    {{ section: 'ap0', device: 'radio0', band: '2.4 GHz', ssid: 'ZWRT-2G', has_key: true, hidden: false, disabled: false }}
+  ],
+  capabilities: {{ modem: true, led: true, fan: true }},
+  modem: {{ present: true, auto_apn: true, apn: '' }},
+  led: {{ present: true, enabled: false, start_time: '23:00', end_time: '07:00' }},
+  fan: {{ present: true, mode: 'auto' }}
+}};
+
+// 2) Launcher read-only mode (draft == null)
+const ro = mod.computeTopologyModel(orig, null);
+assert.strictEqual(ro.uplinks.length, 2);
+assert.strictEqual(ro.router.changed, false);
+assert.strictEqual(ro.router.lanIpValid, true);
+assert.strictEqual(ro.downlinks.length, 3); // LAN + 2 APs
+const roSvg = mod.renderTopologySvg(ro);
+assert.ok(roSvg.includes('<svg') && roSvg.includes('overflow="hidden"') && !roSvg.includes('NaN'));
+
+// 3) Live draft mode with secrets, partial IPv4, XSS, disabled/hidden APs
+const draft = {{
+  hostname: 'ZWRT-<img src=x>',
+  zonename: 'Asia/Shanghai', timezone: 'CST-8',
+  password: 'SuperSecretRoot!', password2: 'SuperSecretRoot!',
+  wan_proto: 'pppoe', wan_user: 'user01', wan_pass: 'SuperSecretPPPoE!',
+  wan_ip: '', wan_mask: '255.255.255.0', wan_gw: '',
+  modem_auto_apn: false, modem_apn: 'cmnet',
+  wifi: [
+    {{ section: 'ap1', device: 'radio1', band: '5 GHz', ssid: '<b>Fast5G</b>', has_key: true, new_key: 'SuperSecretWifi!', hidden: true, disabled: false }},
+    {{ section: 'ap0', device: 'radio0', band: '2.4 GHz', ssid: 'ZWRT-2G', has_key: true, new_key: '', hidden: false, disabled: true }}
+  ],
+  lan_ip: '192.168.1.', lan_mask: '255.255.255.0', lan_dhcp: true,
+  led_enabled: true, led_start: '23:00', led_end: '07:00', fan_mode: 'silent'
+}};
+const live = mod.computeTopologyModel(orig, draft);
+assert.strictEqual(live.router.changed, true);
+assert.strictEqual(live.router.lanIpValid, false);
+assert.strictEqual(live.uplinks[0].changed, true);
+assert.strictEqual(live.uplinks[1].changed, true);
+assert.strictEqual(live.downlinks[1].changed, true);
+assert.strictEqual(live.downlinks[1].keyChanged, true);
+assert.strictEqual(live.downlinks[2].disabled, true);
+const liveSvg = mod.renderTopologySvg(live);
+assert.ok(liveSvg.includes('⚠') && liveSvg.includes('已停用') && liveSvg.includes('待变更'));
+assert.ok(!liveSvg.includes('SuperSecretRoot!') && !liveSvg.includes('SuperSecretPPPoE!') && !liveSvg.includes('SuperSecretWifi!'));
+assert.ok(!liveSvg.includes('<img') && !liveSvg.includes('<b>'));
+
+// 4) Zero-Wi-Fi soft-router
+const softOrig = Object.assign({{}}, orig, {{ wifi: [], capabilities: {{ modem: false, led: false, fan: false }} }});
+const softM = mod.computeTopologyModel(softOrig, null);
+assert.strictEqual(softM.uplinks.length, 1);
+assert.strictEqual(softM.downlinks.length, 1);
+assert.ok(!mod.renderTopologySvg(softM).includes('NaN'));
+
+// 5) >3 Wi-Fi APs overflow folding
+const manyWifi = Object.assign({{}}, orig, {{
+  wifi: [1, 2, 3, 4, 5].map(n => ({{ section: 'ap' + n, device: 'r' + n, band: '5 GHz', ssid: 'SSID-' + n, has_key: true, hidden: false, disabled: false }}))
+}});
+const manyM = mod.computeTopologyModel(manyWifi, null);
+assert.ok(manyM.downlinks.some(d => d.label.includes('+2 个无线接口')));
+assert.ok(!mod.renderTopologySvg(manyM).includes('NaN'));
+console.log('wizard-viz-ok');
+"""
+        res = subprocess.run([NODE, "-e", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("wizard-viz-ok", res.stdout)
 
 
 if __name__ == "__main__":

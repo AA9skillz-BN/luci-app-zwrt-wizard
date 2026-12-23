@@ -60,13 +60,278 @@ function validIpv4(ip) {
 	return true;
 }
 
+function escHtml(s) {
+	return String(s == null ? '' : s)
+		.replace(/&/g, '&amp;')
+		.replace(/</g, '&lt;')
+		.replace(/>/g, '&gt;')
+		.replace(/"/g, '&quot;')
+		.replace(/'/g, '&#39;');
+}
+
+function clipText(str, maxUnits) {
+	var s = String(str == null ? '' : str);
+	var units = 0;
+	var out = '';
+	for (var i = 0; i < s.length; i++) {
+		var w = s.charCodeAt(i) > 0x7f ? 1.85 : 1;
+		if (units + w > maxUnits) return out + '…';
+		units += w;
+		out += s.charAt(i);
+	}
+	return out;
+}
+
+function buildStepRailSvg(stepIdx, totalSteps) {
+	var total = Math.max(2, Number(totalSteps || 6) || 6);
+	var cur = Math.max(0, Math.min(total - 1, Number(stepIdx || 0) || 0));
+	var W = 660;
+	var cellW = W / total;
+	var y = 14;
+	var r = 9.5;
+	var lines = '';
+	var nodes = '';
+	for (var i = 0; i < total; i++) {
+		var cx = cellW * (i + 0.5);
+		if (i < total - 1) {
+			var nx = cellW * (i + 1.5);
+			var lCls = i < cur ? 'zwz-rail-line is-done' : 'zwz-rail-line';
+			lines += '<line x1="' + (cx + r + 2).toFixed(1) + '" y1="' + y + '" x2="' + (nx - r - 2).toFixed(1) + '" y2="' + y + '" class="' + lCls + '"/>';
+		}
+		var nCls = i < cur ? 'is-done' : (i === cur ? 'is-cur' : 'is-todo');
+		var halo = i === cur ? '<circle cx="' + cx.toFixed(1) + '" cy="' + y + '" r="' + (r + 3.5).toFixed(1) + '" class="zwz-rail-halo"/>' : '';
+		var glyph = i < cur ? '✓' : String(i + 1);
+		nodes += '<g class="zwz-rail-node ' + nCls + '">' + halo +
+			'<circle cx="' + cx.toFixed(1) + '" cy="' + y + '" r="' + r + '" class="zwz-rail-dot"/>' +
+			'<text x="' + cx.toFixed(1) + '" y="' + (y + 3.5) + '" text-anchor="middle" class="zwz-rail-glyph">' + escHtml(glyph) + '</text>' +
+			'</g>';
+	}
+	return '<svg class="zwz-rail-svg" viewBox="0 0 660 28" aria-hidden="true">' + lines + nodes + '</svg>';
+}
+
+function computeTopologyModel(orig, draft) {
+	var o = (orig && typeof orig === 'object') ? orig : {};
+	var sysO = o.system || {};
+	var lanO = o.lan || {};
+	var wanO = o.wan || {};
+	var cap = o.capabilities || {};
+	var modO = o.modem || {};
+	var ledO = o.led || {};
+	var fanO = o.fan || {};
+	var wifiO = Array.isArray(o.wifi) ? o.wifi : [];
+	var d = (draft && typeof draft === 'object') ? draft : null;
+
+	var wanProto = String((d ? d.wan_proto : wanO.proto) || 'dhcp').toLowerCase();
+	var wanUser = d ? String(d.wan_user || '') : String(wanO.username || '');
+	var wanIp = d ? String(d.wan_ip || '') : String(wanO.ipaddr || '');
+	var wanChanged = !!(d && (
+		d.wan_proto !== wanO.proto ||
+		(d.wan_proto === 'pppoe' && (d.wan_user !== wanO.username || !!d.wan_pass)) ||
+		(d.wan_proto === 'static' && (d.wan_ip !== wanO.ipaddr || d.wan_mask !== wanO.netmask || d.wan_gw !== wanO.gateway))
+	));
+	var wanSub = wanProto === 'static'
+		? (wanIp || '待填静态 IP')
+		: (wanProto === 'pppoe' ? (wanUser ? ('账号 ' + clipText(wanUser, 12)) : 'PPPoE 拨号') : '自动获取 IP');
+
+	var uplinks = [
+		{ id: 'wan', label: '有线 WAN · ' + wanProto.toUpperCase(), sub: wanSub, changed: wanChanged }
+	];
+
+	if (cap.modem) {
+		var autoApn = d ? !!d.modem_auto_apn : (modO.auto_apn !== false);
+		var apn = d ? String(d.modem_apn || '') : String(modO.apn || '');
+		var modChanged = !!(d && (autoApn !== !!modO.auto_apn || apn !== String(modO.apn || '')));
+		uplinks.push({
+			id: 'modem',
+			label: '5G FM350 蜂窝',
+			sub: autoApn ? '自动识别 APN' : ('APN: ' + (apn || '默认')),
+			changed: modChanged
+		});
+	}
+
+	var hostname = String((d ? d.hostname : sysO.hostname) || 'ZWRT');
+	var lanIp = String((d ? d.lan_ip : lanO.ipaddr) || '192.168.1.1');
+	var lanMask = String((d ? d.lan_mask : lanO.netmask) || '255.255.255.0');
+	var lanIpValid = validIpv4(lanIp);
+	var dhcpEnabled = d ? !!d.lan_dhcp : (lanO.dhcp_enabled !== false);
+	var lanChanged = !!(d && (lanIp !== lanO.ipaddr || lanMask !== lanO.netmask || dhcpEnabled !== (lanO.dhcp_enabled !== false)));
+
+	var fanMode = d ? String(d.fan_mode || 'auto') : String(fanO.mode || 'auto');
+	var ledEn = d ? !!d.led_enabled : !!ledO.enabled;
+	var ledSt = d ? String(d.led_start || '23:00') : String(ledO.start_time || '23:00');
+	var ledEd = d ? String(d.led_end || '07:00') : String(ledO.end_time || '07:00');
+
+	var hwTags = [];
+	if (cap.fan) hwTags.push('风扇 ' + fanMode);
+	if (cap.led) hwTags.push(ledEn ? ('熄灯 ' + ledSt + '-' + ledEd) : 'LED 常亮');
+
+	var routerChanged = !!(d && (
+		hostname !== (sysO.hostname || 'ZWRT') ||
+		d.zonename !== sysO.zonename ||
+		d.timezone !== sysO.timezone ||
+		!!d.password ||
+		lanChanged ||
+		(cap.fan && fanMode !== (fanO.mode || 'auto')) ||
+		(cap.led && (ledEn !== !!ledO.enabled || ledSt !== (ledO.start_time || '23:00') || ledEd !== (ledO.end_time || '07:00')))
+	));
+
+	var downlinks = [
+		{
+			id: 'lan',
+			kind: 'lan',
+			label: '有线 LAN 子网',
+			sub: (lanIpValid ? lanIp : '⚠ IP 格式待完善') + (dhcpEnabled ? ' · DHCP 开' : ' · DHCP 关'),
+			disabled: false,
+			hidden: false,
+			keyChanged: false,
+			invalid: !lanIpValid,
+			changed: lanChanged
+		}
+	];
+
+	var wifiSrc = d && Array.isArray(d.wifi) ? d.wifi : wifiO;
+	var shownWifi = Math.min(3, wifiSrc.length);
+	for (var i = 0; i < shownWifi; i++) {
+		var w = wifiSrc[i] || {};
+		var ow = wifiO[i] || {};
+		var keyChg = !!(d && w.new_key);
+		var wChg = !!(d && (w.ssid !== ow.ssid || keyChg || !!w.hidden !== !!ow.hidden || !!w.disabled !== !!ow.disabled));
+		var tags = [];
+		if (w.disabled) tags.push('已停用');
+		else {
+			if (w.hidden) tags.push('隐藏');
+			if (keyChg) tags.push('已设新密');
+		}
+		downlinks.push({
+			id: 'wifi_' + i,
+			kind: 'wifi',
+			label: String(w.band || w.device || 'Wi-Fi') + ' · ' + String(w.ssid || '未命名'),
+			sub: tags.length ? tags.join(' · ') : '正常广播',
+			disabled: !!w.disabled,
+			hidden: !!w.hidden,
+			keyChanged: keyChg,
+			invalid: false,
+			changed: wChg
+		});
+	}
+	if (wifiSrc.length > 3) {
+		var extraCnt = wifiSrc.length - 3;
+		var extraChg = false;
+		for (var j = 3; j < wifiSrc.length; j++) {
+			var ew = wifiSrc[j] || {};
+			var eow = wifiO[j] || {};
+			if (d && (ew.ssid !== eow.ssid || !!ew.new_key || !!ew.hidden !== !!eow.hidden || !!ew.disabled !== !!eow.disabled))
+				extraChg = true;
+		}
+		downlinks.push({
+			id: 'wifi_more',
+			kind: 'wifi_more',
+			label: '+' + extraCnt + ' 个无线接口',
+			sub: '其余频段已折叠预览',
+			disabled: false,
+			hidden: false,
+			keyChanged: false,
+			invalid: false,
+			changed: extraChg
+		});
+	}
+
+	return {
+		uplinks: uplinks,
+		router: {
+			hostname: hostname,
+			model: String(sysO.model || 'ZWRT Router'),
+			lanIp: lanIp,
+			lanMask: lanMask,
+			lanIpValid: lanIpValid,
+			dhcpEnabled: dhcpEnabled,
+			hwTags: hwTags,
+			changed: routerChanged
+		},
+		downlinks: downlinks
+	};
+}
+
+function renderTopologySvg(model) {
+	var m = model || computeTopologyModel({}, null);
+	var maxSide = Math.max(m.uplinks.length, m.downlinks.length, 1);
+	var H = Math.max(152, 18 + maxSide * 44);
+	var cy = H / 2;
+	var rBoxH = 88;
+	var rBoxY = cy - rBoxH / 2;
+	var paths = '';
+	var nodes = '';
+
+	function stackY(count, idx, boxH) {
+		var gap = 10;
+		var totalH = count * boxH + Math.max(0, count - 1) * gap;
+		var top = (H - totalH) / 2;
+		return top + idx * (boxH + gap);
+	}
+
+	// Uplinks (Left column: x=10, w=174)
+	var upBoxH = 38;
+	for (var i = 0; i < m.uplinks.length; i++) {
+		var u = m.uplinks[i];
+		var uy = stackY(m.uplinks.length, i, upBoxH);
+		var uMidY = uy + upBoxH / 2;
+		paths += '<path d="M 184 ' + uMidY.toFixed(1) + ' C 212 ' + uMidY.toFixed(1) + ', 212 ' + cy.toFixed(1) + ', 240 ' + cy.toFixed(1) +
+			'" class="zwz-topo-link' + (u.changed ? ' is-chg' : '') + '"/>';
+		nodes += '<g class="zwz-topo-node' + (u.changed ? ' is-chg' : '') + '">' +
+			'<rect x="10" y="' + uy.toFixed(1) + '" width="174" height="' + upBoxH + '" rx="9" class="zwz-topo-box"/>' +
+			'<svg x="18" y="' + (uy + 3).toFixed(1) + '" width="158" height="' + (upBoxH - 6) + '" overflow="hidden">' +
+				'<text x="0" y="13" class="zwz-topo-t">' + escHtml(clipText(u.label, u.changed ? 13 : 18)) + '</text>' +
+				'<text x="0" y="27" class="zwz-topo-s">' + escHtml(clipText(u.sub, 20)) + '</text>' +
+			'</svg>' +
+			(u.changed ? '<text x="178" y="' + (uy + 13).toFixed(1) + '" text-anchor="end" class="zwz-topo-chg">待变更</text>' : '') +
+			'</g>';
+	}
+
+	// Center Router Core (x=240, w=200)
+	var rt = m.router;
+	var hwStr = rt.hwTags.length ? rt.hwTags.join(' · ') : rt.model;
+	var rtIpStr = rt.lanIpValid ? ('管理 ' + rt.lanIp) : ('⚠ ' + rt.lanIp);
+	nodes += '<g class="zwz-topo-node is-core' + (rt.changed ? ' is-chg' : '') + (!rt.lanIpValid ? ' is-warn' : '') + '">' +
+		'<rect x="240" y="' + rBoxY.toFixed(1) + '" width="200" height="' + rBoxH + '" rx="12" class="zwz-topo-box is-core"/>' +
+		'<svg x="250" y="' + (rBoxY + 8).toFixed(1) + '" width="180" height="' + (rBoxH - 16) + '" overflow="hidden">' +
+			'<text x="90" y="15" text-anchor="middle" class="zwz-topo-core-h">' + escHtml(clipText(rt.hostname, 16)) + '</text>' +
+			'<text x="90" y="34" text-anchor="middle" class="zwz-topo-core-ip' + (!rt.lanIpValid ? ' is-warn' : '') + '">' + escHtml(clipText(rtIpStr, 22)) + '</text>' +
+			'<text x="90" y="52" text-anchor="middle" class="zwz-topo-s">' + escHtml(clipText(hwStr, 22)) + '</text>' +
+			'<text x="90" y="67" text-anchor="middle" class="zwz-topo-s">' + escHtml(rt.changed ? '● 含待应用变更' : 'ZWRT 路由核心') + '</text>' +
+		'</svg>' +
+		'</g>';
+
+	// Downlinks (Right column: x=496, w=174)
+	var dnBoxH = m.downlinks.length >= 4 ? 34 : 38;
+	for (var j = 0; j < m.downlinks.length; j++) {
+		var dn = m.downlinks[j];
+		var dy = stackY(m.downlinks.length, j, dnBoxH);
+		var dMidY = dy + dnBoxH / 2;
+		var dCls = (dn.disabled ? ' is-off' : '') + (dn.changed ? ' is-chg' : '') + (dn.invalid ? ' is-warn' : '');
+		paths += '<path d="M 440 ' + cy.toFixed(1) + ' C 468 ' + cy.toFixed(1) + ', 468 ' + dMidY.toFixed(1) + ', 496 ' + dMidY.toFixed(1) +
+			'" class="zwz-topo-link' + dCls + '"/>';
+		nodes += '<g class="zwz-topo-node' + dCls + '">' +
+			'<rect x="496" y="' + dy.toFixed(1) + '" width="174" height="' + dnBoxH + '" rx="9" class="zwz-topo-box"/>' +
+			'<svg x="504" y="' + (dy + 2).toFixed(1) + '" width="158" height="' + (dnBoxH - 4) + '" overflow="hidden">' +
+				'<text x="0" y="13" class="zwz-topo-t">' + escHtml(clipText(dn.label, dn.changed ? 13 : 18)) + '</text>' +
+				'<text x="0" y="' + (dnBoxH >= 38 ? 27 : 25) + '" class="zwz-topo-s' + (dn.invalid ? ' is-warn' : '') + '">' + escHtml(clipText(dn.sub, 20)) + '</text>' +
+			'</svg>' +
+			(dn.changed ? '<text x="664" y="' + (dy + 13).toFixed(1) + '" text-anchor="end" class="zwz-topo-chg">待变更</text>' : '') +
+			'</g>';
+	}
+
+	var aria = '路由器实时网络拓扑预览：主机 ' + rt.hostname + '，管理地址 ' + rt.lanIp;
+	return '<svg class="zwz-topo-svg" viewBox="0 0 680 ' + H + '" role="img" aria-label="' + escHtml(aria) + '">' +
+		paths + nodes + '</svg>';
+}
+
 function ensureStyle() {
 	if (typeof document === 'undefined' || document.getElementById('zwrt-wizard-css'))
 		return;
 	var link = document.createElement('link');
 	link.id = 'zwrt-wizard-css';
 	link.rel = 'stylesheet';
-	link.href = L.resource('zwrt-wizard/wizard.css') + '?v=1.0.0';
+	link.href = L.resource('zwrt-wizard/wizard.css') + '?v=1.1.0';
 	document.head.appendChild(link);
 }
 
@@ -171,6 +436,10 @@ var instance = baseclass.extend({
 	_busy: false,
 
 	buildPlan: buildPlan,
+	escHtml: escHtml,
+	buildStepRailSvg: buildStepRailSvg,
+	computeTopologyModel: computeTopologyModel,
+	renderTopologySvg: renderTopologySvg,
 
 	close: function() {
 		if (this._onKey) {
@@ -243,8 +512,34 @@ var instance = baseclass.extend({
 		var shell = E('div', { 'class': 'zwz-shell' });
 		var rail = E('nav', { 'class': 'zwz-rail', 'aria-label': '向导步骤' });
 		var body = E('div', { 'class': 'zwz-body' });
+		var topoOpen = true;
+		var topoSvgHost = E('div', { 'class': 'zwz-topo-host', 'data-zwz': 'topo-host' });
+		var topoTogBtn = E('button', {
+			'type': 'button',
+			'class': 'zwz-topo-tog',
+			'click': function() {
+				topoOpen = !topoOpen;
+				topoSvgHost.style.display = topoOpen ? '' : 'none';
+				topoTogBtn.textContent = topoOpen ? '收起拓扑' : '展开拓扑';
+			}
+		}, '收起拓扑');
+		var topoWrap = E('section', { 'class': 'zwz-topo-card' }, [
+			E('div', { 'class': 'zwz-topo-bar' }, [
+				E('strong', {}, '实时网络拓扑预览'),
+				E('span', { 'class': 'zwz-topo-hint' }, '随输入即时联动 · 不暴露密码'),
+				topoTogBtn
+			]),
+			topoSvgHost
+		]);
+		var stepBody = E('div', { 'class': 'zwz-step-body' });
+		body.appendChild(topoWrap);
+		body.appendChild(stepBody);
 		var errEl = E('div', { 'class': 'zwz-err', 'hidden': 'hidden' }, '');
 		var foot = E('div', { 'class': 'zwz-foot' });
+
+		function refreshTopo() {
+			topoSvgHost.innerHTML = renderTopologySvg(computeTopologyModel(orig, draft));
+		}
 
 		var header = E('div', { 'class': 'zwz-head' }, [
 			E('div', { 'class': 'zwz-brand' }, [
@@ -317,13 +612,21 @@ var instance = baseclass.extend({
 
 		function renderRail() {
 			rail.innerHTML = '';
+			var svgRow = E('div', { 'class': 'zwz-rail-svg-desk' });
+			svgRow.innerHTML = buildStepRailSvg(stepIdx, STEPS.length);
+			var pct = Math.round(((stepIdx + 1) / STEPS.length) * 100);
+			var mobProg = E('div', { 'class': 'zwz-rail-prog', 'aria-hidden': 'true' }, [
+				E('span', { 'class': 'zwz-rail-prog-fill', 'style': 'width:' + pct + '%' })
+			]);
+			var btns = E('div', { 'class': 'zwz-rail-btns' });
 			for (var i = 0; i < STEPS.length; i++) {
 				var st = STEPS[i];
 				var cls = 'zwz-step' + (i === stepIdx ? ' is-cur' : (i < stepIdx ? ' is-done' : ''));
-				rail.appendChild(E('button', {
+				btns.appendChild(E('button', {
 					'type': 'button',
 					'class': cls,
 					'data-idx': String(i),
+					'aria-current': i === stepIdx ? 'step' : 'false',
 					'click': function() {
 						if (self._busy) return;
 						var target = Number(this.getAttribute('data-idx'));
@@ -336,10 +639,13 @@ var instance = baseclass.extend({
 						renderStep();
 					}
 				}, [
-					E('span', { 'class': 'zwz-step-num' }, String(i + 1)),
+					E('span', { 'class': 'zwz-step-num' }, i < stepIdx ? '✓' : String(i + 1)),
 					E('span', { 'class': 'zwz-step-lbl' }, st.nav)
 				]));
 			}
+			rail.appendChild(svgRow);
+			rail.appendChild(mobProg);
+			rail.appendChild(btns);
 		}
 
 		function renderStep() {
@@ -347,7 +653,8 @@ var instance = baseclass.extend({
 			var titleEl = header.querySelector('[data-zwz="title"]');
 			if (titleEl) titleEl.textContent = step.title;
 			renderRail();
-			body.innerHTML = '';
+			refreshTopo();
+			stepBody.innerHTML = '';
 
 			if (step.id === 'welcome') {
 				var capPills = [
@@ -358,7 +665,7 @@ var instance = baseclass.extend({
 				if (orig.capabilities.led) capPills.push(E('span', { 'class': 'zwz-pill' }, '支持 LED 夜间熄灯'));
 				if (orig.capabilities.fan) capPills.push(E('span', { 'class': 'zwz-pill' }, '支持温控风扇'));
 
-				body.appendChild(E('div', { 'class': 'zwz-welcome' }, [
+				stepBody.appendChild(E('div', { 'class': 'zwz-welcome' }, [
 					E('p', { 'class': 'zwz-lead' }, '欢迎使用 ZWRT 极光路由系统。向导将用 6 个清晰步骤协助完成初始网络、无线与硬件偏好配置。'),
 					E('div', { 'class': 'zwz-pills' }, capPills),
 					E('div', { 'class': 'zwz-safety-box' }, [
@@ -368,7 +675,7 @@ var instance = baseclass.extend({
 				]));
 			} else if (step.id === 'system') {
 				var hnInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': draft.hostname });
-				hnInp.addEventListener('input', function() { draft.hostname = hnInp.value.trim(); });
+				hnInp.addEventListener('input', function() { draft.hostname = hnInp.value.trim(); refreshTopo(); });
 
 				var tzSel = E('select', { 'class': 'cbi-input-select' }, TIMEZONES.map(function(tz) {
 					return E('option', {
@@ -380,14 +687,15 @@ var instance = baseclass.extend({
 					var p = tzSel.value.split('|');
 					draft.zonename = p[0];
 					draft.timezone = p[1];
+					refreshTopo();
 				});
 
 				var pw1 = E('input', { 'type': 'password', 'class': 'cbi-input-text', 'autocomplete': 'new-password', 'placeholder': '留空则保持现有管理员密码不变', 'value': draft.password });
 				var pw2 = E('input', { 'type': 'password', 'class': 'cbi-input-text', 'autocomplete': 'new-password', 'placeholder': '再次输入新密码确认', 'value': draft.password2 });
-				pw1.addEventListener('input', function() { draft.password = pw1.value; });
+				pw1.addEventListener('input', function() { draft.password = pw1.value; refreshTopo(); });
 				pw2.addEventListener('input', function() { draft.password2 = pw2.value; });
 
-				body.appendChild(E('div', { 'class': 'zwz-form' }, [
+				stepBody.appendChild(E('div', { 'class': 'zwz-form' }, [
 					E('div', { 'class': 'zwz-row' }, [ E('label', {}, '路由器主机名'), hnInp ]),
 					E('div', { 'class': 'zwz-row' }, [ E('label', {}, '系统时区'), tzSel ]),
 					E('div', { 'class': 'zwz-row' }, [ E('label', {}, '新管理员密码 (root)'), pw1 ]),
@@ -406,17 +714,17 @@ var instance = baseclass.extend({
 					if (draft.wan_proto === 'pppoe') {
 						var uInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': draft.wan_user, 'placeholder': '宽带账号' });
 						var pInp = E('input', { 'type': 'password', 'class': 'cbi-input-text', 'value': draft.wan_pass, 'placeholder': orig.wan.has_password ? '留空保持原宽带密码' : '宽带密码' });
-						uInp.addEventListener('input', function() { draft.wan_user = uInp.value.trim(); });
-						pInp.addEventListener('input', function() { draft.wan_pass = pInp.value; });
+						uInp.addEventListener('input', function() { draft.wan_user = uInp.value.trim(); refreshTopo(); });
+						pInp.addEventListener('input', function() { draft.wan_pass = pInp.value; refreshTopo(); });
 						extraBox.appendChild(E('div', { 'class': 'zwz-row' }, [ E('label', {}, 'PPPoE 账号'), uInp ]));
 						extraBox.appendChild(E('div', { 'class': 'zwz-row' }, [ E('label', {}, 'PPPoE 密码'), pInp ]));
 					} else if (draft.wan_proto === 'static') {
 						var ipInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': draft.wan_ip, 'placeholder': '例如 192.168.1.2' });
 						var mkInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': draft.wan_mask });
 						var gwInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': draft.wan_gw, 'placeholder': '例如 192.168.1.1' });
-						ipInp.addEventListener('input', function() { draft.wan_ip = ipInp.value.trim(); });
-						mkInp.addEventListener('input', function() { draft.wan_mask = mkInp.value.trim(); });
-						gwInp.addEventListener('input', function() { draft.wan_gw = gwInp.value.trim(); });
+						ipInp.addEventListener('input', function() { draft.wan_ip = ipInp.value.trim(); refreshTopo(); });
+						mkInp.addEventListener('input', function() { draft.wan_mask = mkInp.value.trim(); refreshTopo(); });
+						gwInp.addEventListener('input', function() { draft.wan_gw = gwInp.value.trim(); refreshTopo(); });
 						extraBox.appendChild(E('div', { 'class': 'zwz-row' }, [ E('label', {}, '静态 IPv4 地址'), ipInp ]));
 						extraBox.appendChild(E('div', { 'class': 'zwz-row' }, [ E('label', {}, '子网掩码'), mkInp ]));
 						extraBox.appendChild(E('div', { 'class': 'zwz-row' }, [ E('label', {}, '默认网关'), gwInp ]));
@@ -425,6 +733,7 @@ var instance = baseclass.extend({
 				protoSel.addEventListener('change', function() {
 					draft.wan_proto = protoSel.value;
 					paintWanExtra();
+					refreshTopo();
 				});
 				paintWanExtra();
 
@@ -439,15 +748,16 @@ var instance = baseclass.extend({
 					autoCb.addEventListener('change', function() {
 						draft.modem_auto_apn = !!autoCb.checked;
 						apnInp.disabled = draft.modem_auto_apn;
+						refreshTopo();
 					});
-					apnInp.addEventListener('input', function() { draft.modem_apn = apnInp.value.trim(); });
+					apnInp.addEventListener('input', function() { draft.modem_apn = apnInp.value.trim(); refreshTopo(); });
 					form.appendChild(E('div', { 'class': 'zwz-card' }, [
 						E('h4', {}, 'FM350 5G 蜂窝上行'),
 						E('label', { 'class': 'cbi-checkbox' }, [ autoCb, E('span', {}, '根据 SIM 卡运营商自动匹配 APN（推荐）') ]),
 						E('div', { 'class': 'zwz-row' }, [ E('label', {}, '自定义 APN'), apnInp ])
 					]));
 				}
-				body.appendChild(form);
+				stepBody.appendChild(form);
 			} else if (step.id === 'wifi') {
 				var formW = E('div', { 'class': 'zwz-form' });
 				if (!draft.wifi.length) {
@@ -476,10 +786,10 @@ var instance = baseclass.extend({
 						var kInp = E('input', { 'type': 'password', 'class': 'cbi-input-text', 'maxlength': '63', 'autocomplete': 'new-password', 'value': w.new_key, 'placeholder': w.has_key ? '留空保持原无线密码不变' : '设置新密码（8–63 位）' });
 						var enCb = E('input', { 'type': 'checkbox', 'checked': !w.disabled ? 'checked' : null });
 						var hdCb = E('input', { 'type': 'checkbox', 'checked': w.hidden ? 'checked' : null });
-						sInp.addEventListener('input', function() { w.ssid = sInp.value.trim(); });
-						kInp.addEventListener('input', function() { w.new_key = kInp.value; });
-						enCb.addEventListener('change', function() { w.disabled = !enCb.checked; });
-						hdCb.addEventListener('change', function() { w.hidden = !!hdCb.checked; });
+						sInp.addEventListener('input', function() { w.ssid = sInp.value.trim(); refreshTopo(); });
+						kInp.addEventListener('input', function() { w.new_key = kInp.value; refreshTopo(); });
+						enCb.addEventListener('change', function() { w.disabled = !enCb.checked; refreshTopo(); });
+						hdCb.addEventListener('change', function() { w.hidden = !!hdCb.checked; refreshTopo(); });
 
 						formW.appendChild(E('div', { 'class': 'zwz-card' }, [
 							E('h4', {}, w.band + ' · ' + w.device),
@@ -492,14 +802,14 @@ var instance = baseclass.extend({
 						]));
 					});
 				}
-				body.appendChild(formW);
+				stepBody.appendChild(formW);
 			} else if (step.id === 'lan') {
 				var lip = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': draft.lan_ip });
 				var lmk = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': draft.lan_mask });
 				var dhcpCb = E('input', { 'type': 'checkbox', 'checked': draft.lan_dhcp ? 'checked' : null });
-				lip.addEventListener('input', function() { draft.lan_ip = lip.value.trim(); });
-				lmk.addEventListener('input', function() { draft.lan_mask = lmk.value.trim(); });
-				dhcpCb.addEventListener('change', function() { draft.lan_dhcp = !!dhcpCb.checked; });
+				lip.addEventListener('input', function() { draft.lan_ip = lip.value.trim(); refreshTopo(); });
+				lmk.addEventListener('input', function() { draft.lan_mask = lmk.value.trim(); refreshTopo(); });
+				dhcpCb.addEventListener('change', function() { draft.lan_dhcp = !!dhcpCb.checked; refreshTopo(); });
 
 				var formL = E('div', { 'class': 'zwz-form' }, [
 					E('div', { 'class': 'zwz-row' }, [ E('label', {}, 'LAN 管理 IPv4'), lip ]),
@@ -511,9 +821,9 @@ var instance = baseclass.extend({
 					var lcb = E('input', { 'type': 'checkbox', 'checked': draft.led_enabled ? 'checked' : null });
 					var ls = E('input', { 'type': 'time', 'class': 'cbi-input-text', 'value': draft.led_start });
 					var le = E('input', { 'type': 'time', 'class': 'cbi-input-text', 'value': draft.led_end });
-					lcb.addEventListener('change', function() { draft.led_enabled = !!lcb.checked; });
-					ls.addEventListener('change', function() { draft.led_start = (ls.value || '23:00').slice(0, 5); });
-					le.addEventListener('change', function() { draft.led_end = (le.value || '07:00').slice(0, 5); });
+					lcb.addEventListener('change', function() { draft.led_enabled = !!lcb.checked; refreshTopo(); });
+					ls.addEventListener('change', function() { draft.led_start = (ls.value || '23:00').slice(0, 5); refreshTopo(); });
+					le.addEventListener('change', function() { draft.led_end = (le.value || '07:00').slice(0, 5); refreshTopo(); });
 					formL.appendChild(E('div', { 'class': 'zwz-card' }, [
 						E('h4', {}, '夜间 LED 定时熄灯'),
 						E('label', { 'class': 'cbi-checkbox' }, [ lcb, E('span', {}, '启用夜间自动熄灯') ]),
@@ -530,11 +840,11 @@ var instance = baseclass.extend({
 						E('option', { 'value': 'silent', 'selected': draft.fan_mode === 'silent' ? 'selected' : null }, '静音优先 (silent)'),
 						E('option', { 'value': 'performance', 'selected': draft.fan_mode === 'performance' ? 'selected' : null }, '强劲散热 (performance)')
 					]);
-					fSel.addEventListener('change', function() { draft.fan_mode = fSel.value; });
+					fSel.addEventListener('change', function() { draft.fan_mode = fSel.value; refreshTopo(); });
 					formL.appendChild(E('div', { 'class': 'zwz-row' }, [ E('label', {}, '温控风扇策略'), fSel ]));
 				}
 
-				body.appendChild(formL);
+				stepBody.appendChild(formL);
 			} else if (step.id === 'confirm') {
 				var plan = buildPlan(orig, draft);
 				var bList = plan.trackB.length
@@ -544,7 +854,7 @@ var instance = baseclass.extend({
 					? E('ul', { 'class': 'zwz-diff-list' }, plan.trackA.map(function(t) { return E('li', {}, t); }))
 					: E('p', { 'class': 'zwz-muted' }, '无网络/无线变更，无需触发 90 秒回滚');
 
-				body.appendChild(E('div', { 'class': 'zwz-confirm' }, [
+				stepBody.appendChild(E('div', { 'class': 'zwz-confirm' }, [
 					E('div', { 'class': 'zwz-card' }, [
 						E('h4', {}, '轨道 B · 系统与硬件安全项（优先原子落盘）'),
 						bList

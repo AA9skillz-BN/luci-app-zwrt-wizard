@@ -26,7 +26,7 @@ return view.extend({
 			var link = document.createElement('link');
 			link.id = 'zwrt-wizard-css';
 			link.rel = 'stylesheet';
-			link.href = L.resource('zwrt-wizard/wizard.css') + '?v=1.0.0';
+			link.href = L.resource('zwrt-wizard/wizard.css') + '?v=1.1.0';
 			document.head.appendChild(link);
 		}
 
@@ -46,6 +46,9 @@ return view.extend({
 				if (window.zwToast) window.zwToast('首登提示偏好已保存', 'ok');
 			});
 		});
+
+		var topoHost = E('div', { 'class': 'zwz-topo-host' });
+		topoHost.innerHTML = wizModal.renderTopologySvg(wizModal.computeTopologyModel(st, null));
 
 		var root = E('div', { 'class': 'zwz-page' }, [
 			E('section', { 'class': 'zwz-hero' }, [
@@ -67,6 +70,11 @@ return view.extend({
 						}
 					}, '启动配置向导')
 				])
+			]),
+
+			E('section', { 'class': 'zwz-info-card zwz-topo-overview' }, [
+				E('h4', {}, '当前网络拓扑总览'),
+				topoHost
 			]),
 
 			E('section', { 'class': 'zwz-grid' }, [
