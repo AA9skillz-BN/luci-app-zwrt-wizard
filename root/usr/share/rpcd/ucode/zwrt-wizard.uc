@@ -60,10 +60,23 @@ function setRootPassword(pw) {
 	return { ok: rc == 0, error: rc == 0 ? null : 'chpasswd_failed' };
 }
 
+function joinDns(v) {
+	if (type(v) == 'array') {
+		let out = [];
+		for (let item in v) {
+			let s = trim('' + (item || ''));
+			if (length(s) > 0) push(out, s);
+		}
+		return join(' ', out);
+	}
+	return trim('' + (v || ''));
+}
+
 function collectStatus() {
 	let c = cursor();
 	let completed = (c.get('zwrt_wizard', 'main', 'completed') == '1');
 	let auto_prompt = (c.get('zwrt_wizard', 'main', 'auto_prompt') != '0');
+	let saved_role = '' + (c.get('zwrt_wizard', 'main', 'role') || '');
 
 	let hostname = '';
 	let zonename = 'Asia/Shanghai';
@@ -83,7 +96,12 @@ function collectStatus() {
 	let lan = {
 		ipaddr: '' + (c.get('network', 'lan', 'ipaddr') || '192.168.1.1'),
 		netmask: '' + (c.get('network', 'lan', 'netmask') || '255.255.255.0'),
-		dhcp_enabled: (c.get('dhcp', 'lan', 'ignore') != '1')
+		dhcp_enabled: (c.get('dhcp', 'lan', 'ignore') != '1'),
+		gateway: '' + (c.get('network', 'lan', 'gateway') || ''),
+		dns: joinDns(c.get('network', 'lan', 'dns')),
+		ra: '' + (c.get('dhcp', 'lan', 'ra') || ''),
+		dhcpv6: '' + (c.get('dhcp', 'lan', 'dhcpv6') || ''),
+		ndp: '' + (c.get('dhcp', 'lan', 'ndp') || '')
 	};
 
 	let wan = {
@@ -93,13 +111,45 @@ function collectStatus() {
 		ipaddr: '' + (c.get('network', 'wan', 'ipaddr') || ''),
 		netmask: '' + (c.get('network', 'wan', 'netmask') || '255.255.255.0'),
 		gateway: '' + (c.get('network', 'wan', 'gateway') || ''),
-		dns: '' + (c.get('network', 'wan', 'dns') || '')
+		dns: joinDns(c.get('network', 'wan', 'dns')),
+		peerdns: (c.get('network', 'wan', 'peerdns') != '0')
 	};
 
+	let has_wan6 = (c.get('network', 'wan6') != null);
+	let wan6_proto = has_wan6 ? ('' + (c.get('network', 'wan6', 'proto') || 'dhcpv6')) : '';
+	let wan6_disabled = has_wan6 ? (c.get('network', 'wan6', 'disabled') == '1') : false;
+	let ipv6_mode = 'auto';
+	if ((lan.ra == 'disabled' && lan.dhcpv6 == 'disabled') || (has_wan6 && wan6_disabled))
+		ipv6_mode = 'disabled';
+	else if (lan.ra == 'relay' || lan.dhcpv6 == 'relay')
+		ipv6_mode = 'relay';
+
+	let ipv6 = {
+		has_wan6,
+		wan6_proto,
+		wan6_disabled,
+		mode: ipv6_mode
+	};
+
+	let role = 'main';
+	if (!lan.dhcp_enabled && length(lan.gateway) > 0)
+		role = (saved_role == 'ap') ? 'ap' : 'bypass';
+
 	let radioBand = {};
+	let radios = [];
 	c.foreach('wireless', 'wifi-device', function(d) {
 		let b = lc('' + (d.band || ''));
-		radioBand[d['.name']] = (b == '5g') ? '5 GHz' : (b == '6g' ? '6 GHz' : '2.4 GHz');
+		let band_key = (b == '5g') ? '5g' : (b == '6g' ? '6g' : '2g');
+		let band_lbl = (band_key == '5g') ? '5 GHz' : (band_key == '6g' ? '6 GHz' : '2.4 GHz');
+		radioBand[d['.name']] = band_lbl;
+		push(radios, {
+			device: d['.name'],
+			band: band_lbl,
+			band_key,
+			country: '' + (d.country || ''),
+			channel: '' + (d.channel || 'auto'),
+			htmode: '' + (d.htmode || '')
+		});
 	});
 
 	let wifi = [];
@@ -143,12 +193,15 @@ function collectStatus() {
 
 	return {
 		ok: true,
-		version: '1.1.0',
+		version: '1.2.0',
 		completed,
 		auto_prompt,
+		role,
 		system: { board_name, model, hostname, zonename, timezone, build_tag },
 		lan,
 		wan,
+		ipv6,
+		radios,
 		wifi,
 		capabilities: { modem: has_modem, led: has_led, fan: has_fan },
 		modem,

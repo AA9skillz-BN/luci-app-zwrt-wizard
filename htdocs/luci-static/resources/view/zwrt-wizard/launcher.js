@@ -26,7 +26,7 @@ return view.extend({
 			var link = document.createElement('link');
 			link.id = 'zwrt-wizard-css';
 			link.rel = 'stylesheet';
-			link.href = L.resource('zwrt-wizard/wizard.css') + '?v=1.1.0';
+			link.href = L.resource('zwrt-wizard/wizard.css') + '?v=1.2.0';
 			document.head.appendChild(link);
 		}
 
@@ -34,6 +34,11 @@ return view.extend({
 		var sys = st.system || {};
 		var lan = st.lan || {};
 		var wan = st.wan || {};
+		var ipv6 = st.ipv6 || {};
+		var roleMap = { main: '主路由模式', bypass: '旁路由网关', ap: '纯无线 AP' };
+		var ipv6Map = { auto: '自动原生 (DHCPv6+RA)', relay: '中继模式 (Relay)', disabled: '已关闭' };
+		var roleLabel = roleMap[st.role] || '主路由模式';
+		var ipv6Label = ipv6Map[ipv6.mode] || '自动原生';
 		var completed = !!st.completed;
 		var autoPrompt = st.auto_prompt !== false;
 
@@ -86,8 +91,9 @@ return view.extend({
 				]),
 				E('article', { 'class': 'zwz-info-card' }, [
 					E('h4', {}, '网络与无线'),
+					E('div', { 'class': 'zwz-kv' }, [ E('span', {}, '运行模式'), E('strong', {}, roleLabel) ]),
 					E('div', { 'class': 'zwz-kv' }, [ E('span', {}, 'LAN 管理地址'), E('strong', {}, lan.ipaddr || '--') ]),
-					E('div', { 'class': 'zwz-kv' }, [ E('span', {}, 'WAN 上网方式'), E('strong', {}, String(wan.proto || 'dhcp').toUpperCase()) ]),
+					E('div', { 'class': 'zwz-kv' }, [ E('span', {}, 'WAN / IPv6'), E('strong', {}, String(wan.proto || 'dhcp').toUpperCase() + ' · ' + ipv6Label) ]),
 					E('div', { 'class': 'zwz-kv' }, [ E('span', {}, '无线 AP 数量'), E('strong', {}, String((st.wifi || []).length) + ' 个') ])
 				]),
 				E('article', { 'class': 'zwz-info-card' }, [

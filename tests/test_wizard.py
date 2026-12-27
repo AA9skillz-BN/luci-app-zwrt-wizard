@@ -19,7 +19,7 @@ class ZwrtWizardTests(unittest.TestCase):
     def test_package_layout_contracts_and_syntax(self):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertIn("PKG_NAME:=luci-app-zwrt-wizard", makefile)
-        self.assertIn("PKG_VERSION:=1.1.0", makefile)
+        self.assertIn("PKG_VERSION:=1.2.0", makefile)
         self.assertIn("PKGARCH:=all", makefile)
         self.assertNotIn("$$f", makefile)
 
@@ -40,17 +40,24 @@ class ZwrtWizardTests(unittest.TestCase):
         modal_js = (ROOT / "htdocs/luci-static/resources/zwrt-wizard/modal.js").read_text(encoding="utf-8")
         self.assertIn("'require baseclass'", modal_js)
         self.assertIn("ui.changes.apply(true)", modal_js)
+        self.assertIn("uci-applied", modal_js)
+        self.assertIn("uci-rollback", modal_js)
+        self.assertIn("?v=1.2.0", modal_js)
         self.assertIn("zwrt:open-wizard", modal_js)
         self.assertIn("computeTopologyModel", modal_js)
 
         launcher_js = (ROOT / "htdocs/luci-static/resources/view/zwrt-wizard/launcher.js").read_text(encoding="utf-8")
         self.assertIn("computeTopologyModel", launcher_js)
         self.assertIn("renderTopologySvg", launcher_js)
+        self.assertIn("?v=1.2.0", launcher_js)
 
         uc = (ROOT / "root/usr/share/rpcd/ucode/zwrt-wizard.uc").read_text(encoding="utf-8")
         self.assertNotIn("(?:", uc)
         self.assertNotIn("/\\x00/", uc)
-        self.assertIn("version: '1.1.0'", uc)
+        self.assertNotRegex(uc, r"/[^/\n]*(\+\?|\*\?|\?\?)[^/\n]*/", "ucode uses POSIX ERE")
+        self.assertNotRegex(uc, r"/[^/\n]*(?<!\\)\[[^\]\n]*\\[sdwSDW][^\]\n]*\][^/\n]*/", "ucode ERE forbids \\s in [...]")
+        self.assertNotRegex(uc, r"\.(toUpperCase|toLowerCase|startsWith|endsWith|includes)\(", "ucode has no JS string methods")
+        self.assertIn("version: '1.2.0'", uc)
 
         if NODE:
             for rel in (
@@ -106,10 +113,14 @@ class ZwrtWizardTests(unittest.TestCase):
 let store = {
 	zwrt_wizard: { main: { '.type': 'wizard', completed: '0', auto_prompt: '1' } },
 	system: { cfg01: { '.type': 'system', hostname: 'AP3000M', zonename: 'Asia/Shanghai', timezone: 'CST-8' } },
-	network: { lan: { ipaddr: '192.168.10.1', netmask: '255.255.255.0' }, wan: { proto: 'dhcp' } },
-	dhcp: { lan: { ignore: '0' } },
+	network: {
+		lan: { ipaddr: '192.168.10.1', netmask: '255.255.255.0', gateway: '', dns: [] },
+		wan: { proto: 'dhcp', dns: ['223.5.5.5', '119.29.29.29'], peerdns: '0' },
+		wan6: { proto: 'dhcpv6', disabled: '0' }
+	},
+	dhcp: { lan: { ignore: '0', ra: 'server', dhcpv6: 'server', ndp: '' } },
 	wireless: {
-		radio1: { '.type': 'wifi-device', band: '5g' },
+		radio1: { '.type': 'wifi-device', band: '5g', country: 'CN', channel: '36', htmode: 'HE160' },
 		ap1: { '.type': 'wifi-iface', device: 'radio1', mode: 'ap', ssid: 'ZWRT-5G', key: 'TopSecret123', encryption: 'sae-mixed', hidden: '0', disabled: '0' }
 	},
 	fm350: { main: { apn: 'ctnet', auto_apn: '1' } },
@@ -118,7 +129,11 @@ let store = {
 };
 export function cursor() {
 	return {
-		get: (p, s, o) => (store[p] && store[p][s]) ? store[p][s][o] : null,
+		get: (p, s, o) => {
+			if (!store[p] || !store[p][s]) return null;
+			if (o == null) return store[p][s]['.type'] || 'interface';
+			return store[p][s][o];
+		},
 		set: (p, s, o, v) => {
 			if (!store[p]) store[p] = {};
 			if (!store[p][s]) store[p][s] = {};
@@ -182,7 +197,17 @@ print(sprintf('%J\\n', {{ st, bad, ok, after }}));
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
             out = json.loads(res.stdout)
             self.assertTrue(out["st"]["ok"])
-            self.assertEqual(out["st"]["version"], "1.1.0")
+            self.assertEqual(out["st"]["version"], "1.2.0")
+            self.assertEqual(out["st"]["role"], "main")
+            self.assertEqual(out["st"]["wan"]["dns"], "223.5.5.5 119.29.29.29")
+            self.assertFalse(out["st"]["wan"]["peerdns"])
+            self.assertTrue(out["st"]["ipv6"]["has_wan6"])
+            self.assertEqual(out["st"]["ipv6"]["mode"], "auto")
+            self.assertEqual(out["st"]["lan"]["ra"], "server")
+            self.assertEqual(out["st"]["radios"][0]["device"], "radio1")
+            self.assertEqual(out["st"]["radios"][0]["band_key"], "5g")
+            self.assertEqual(out["st"]["radios"][0]["country"], "CN")
+            self.assertEqual(out["st"]["radios"][0]["htmode"], "HE160")
             self.assertFalse(out["st"]["completed"])
             self.assertNotIn("key", out["st"]["wifi"][0], "must never return plaintext wifi key")
             self.assertTrue(out["st"]["wifi"][0]["has_key"])
@@ -298,6 +323,249 @@ console.log('wizard-viz-ok');
         res = subprocess.run([NODE, "-e", script], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertIn("wizard-viz-ok", res.stdout)
+
+    @unittest.skipUnless(NODE, "node required")
+    def test_v120_modes_ipv6_wan_dns_odhcpd_wifi_and_track_a_event_race(self):
+        js_path = (ROOT / "htdocs/luci-static/resources/zwrt-wizard/modal.js").as_posix()
+        script = f"""
+const fs = require('fs');
+const assert = require('assert');
+const src = fs.readFileSync({json.dumps(js_path)}, 'utf8').replace(/^'require .*';$/gm, '');
+
+// Minimal DOM & event-bus harness to verify applyAll() Track A event gating
+function makeNode(tag, attrs, children) {{
+  const listeners = {{}};
+  const node = {{
+    tagName: String(tag || 'div').toUpperCase(),
+    attrs: Object.assign({{}}, attrs || {{}}),
+    children: [],
+    style: {{}},
+    value: (attrs && attrs.value != null) ? String(attrs.value) : '',
+    checked: !!(attrs && attrs.checked),
+    disabled: !!(attrs && attrs.disabled),
+    hidden: !!(attrs && attrs.hidden),
+    textContent: '',
+    innerHTML: '',
+    parentNode: null,
+    addEventListener(ev, fn) {{ (listeners[ev] = listeners[ev] || []).push(fn); }},
+    removeEventListener(ev, fn) {{ listeners[ev] = (listeners[ev] || []).filter(f => f !== fn); }},
+    dispatch(ev, obj) {{ (listeners[ev] || []).slice().forEach(f => f.call(node, obj || {{ type: ev }})); }},
+    getAttribute(k) {{ return this.attrs[k] != null ? String(this.attrs[k]) : null; }},
+    appendChild(c) {{
+      if (c && typeof c === 'object') {{ c.parentNode = this; this.children.push(c); }}
+      return c;
+    }},
+    removeChild(c) {{ this.children = this.children.filter(x => x !== c); if (c) c.parentNode = null; }},
+    querySelector(sel) {{
+      const m = sel.match(/^\\[([^=]+)="([^"]+)"\\]$/);
+      if (!m) return null;
+      const walk = (n) => {{
+        if (n.attrs && String(n.attrs[m[1]]) === m[2]) return n;
+        for (const ch of (n.children || [])) {{
+          const hit = walk(ch);
+          if (hit) return hit;
+        }}
+        return null;
+      }};
+      return walk(this);
+    }}
+  }};
+  if (attrs && typeof attrs.click === 'function') node.addEventListener('click', attrs.click);
+  const flat = (x) => {{
+    if (Array.isArray(x)) x.forEach(flat);
+    else if (x && typeof x === 'object') node.appendChild(x);
+    else if (typeof x === 'string') node.textContent += x;
+  }};
+  flat(children);
+  return node;
+}}
+
+const docListeners = {{}};
+global.document = {{
+  head: makeNode('head'),
+  body: makeNode('body'),
+  getElementById: () => null,
+  createElement: (t) => makeNode(t),
+  addEventListener(ev, fn) {{ (docListeners[ev] = docListeners[ev] || []).push(fn); }},
+  removeEventListener(ev, fn) {{ docListeners[ev] = (docListeners[ev] || []).filter(f => f !== fn); }},
+  dispatchEvent(ev) {{ (docListeners[ev.type] || []).slice().forEach(f => f(ev)); }}
+}};
+const toasts = [];
+global.window = {{ zwToast: (msg, lvl) => toasts.push({{ msg, lvl }}), addEventListener: () => {{}} }};
+
+const baseOrig = {{
+  ok: true,
+  version: '1.2.0',
+  role: 'main',
+  system: {{ hostname: 'AP3000M', model: 'AirPi AP3000M', zonename: 'Asia/Shanghai', timezone: 'CST-8' }},
+  lan: {{ ipaddr: '192.168.10.1', netmask: '255.255.255.0', dhcp_enabled: true, gateway: '', dns: '', ra: 'server', dhcpv6: 'server', ndp: '' }},
+  wan: {{ proto: 'dhcp', username: '', has_password: false, ipaddr: '', netmask: '255.255.255.0', gateway: '', dns: '', peerdns: true }},
+  ipv6: {{ has_wan6: true, wan6_proto: 'dhcpv6', wan6_disabled: false, mode: 'auto' }},
+  radios: [
+    {{ device: 'radio1', band: '5 GHz', band_key: '5g', country: 'CN', channel: '36', htmode: 'HE80' }},
+    {{ device: 'radio0', band: '2.4 GHz', band_key: '2g', country: 'CN', channel: '6', htmode: 'HE20' }}
+  ],
+  wifi: [
+    {{ section: 'ap1', device: 'radio1', band: '5 GHz', ssid: 'ZWRT-5G', encryption: 'sae-mixed', has_key: true, hidden: false, disabled: false }},
+    {{ section: 'ap0', device: 'radio0', band: '2.4 GHz', ssid: 'ZWRT-2G', encryption: 'psk2', has_key: true, hidden: false, disabled: false }}
+  ],
+  capabilities: {{ modem: false, led: false, fan: false }},
+  modem: {{ present: false, auto_apn: true, apn: '' }},
+  led: {{ present: false, enabled: false, start_time: '23:00', end_time: '07:00' }},
+  fan: {{ present: false, mode: 'auto' }}
+}};
+
+const uciCalls = [];
+const rpcCalls = [];
+let applyCalls = 0;
+const baseclass = {{ extend: (obj) => obj }};
+const uci = {{
+  load: (c) => Promise.resolve(c),
+  set: (c, s, o, v) => uciCalls.push({{ action: 'set', c, s, o, v }}),
+  unset: (c, s, o) => uciCalls.push({{ action: 'unset', c, s, o }}),
+  save: () => Promise.resolve()
+}};
+const rpc = {{
+  declare: (spec) => (...args) => {{
+    rpcCalls.push({{ method: spec.method, args }});
+    if (spec.method === 'status') return Promise.resolve(baseOrig);
+    return Promise.resolve({{ ok: true, applied: [] }});
+  }}
+}};
+const ui = {{
+  changes: {{
+    apply: () => {{ applyCalls++; return Promise.resolve(); }}
+  }}
+}};
+const L = {{ resource: (p) => p }};
+const E = makeNode;
+const mod = new Function('baseclass', 'uci', 'rpc', 'ui', 'L', 'E', src)(baseclass, uci, rpc, ui, L, E);
+
+function makeDraft(overrides) {{
+  return Object.assign({{
+    role: 'main',
+    hostname: 'AP3000M', zonename: 'Asia/Shanghai', timezone: 'CST-8', password: '', password2: '',
+    wan_proto: 'dhcp', wan_user: '', wan_pass: '', wan_ip: '', wan_mask: '255.255.255.0', wan_gw: '', wan_dns: '',
+    ipv6_mode: 'auto',
+    lan_ip: '192.168.10.1', lan_mask: '255.255.255.0', lan_dhcp: true, lan_gateway: '', lan_dns: '',
+    modem_auto_apn: true, modem_apn: '', unified_wifi_key: '',
+    radios: baseOrig.radios.map(r => Object.assign({{}}, r)),
+    wifi: baseOrig.wifi.map(w => Object.assign({{}}, w, {{ new_key: '' }})),
+    led_enabled: false, led_start: '23:00', led_end: '07:00', fan_mode: 'auto'
+  }}, overrides || {{}});
+}}
+
+// 1) Bypass mode: gateway, lan_dns, dhcp ignore + odhcpd suppression + wan6 disabled + atomic Track A role/completed
+const bypassPlan = mod.buildPlan(baseOrig, makeDraft({{
+  role: 'bypass', lan_ip: '192.168.10.2', lan_gateway: '192.168.10.1', lan_dns: '192.168.10.1', lan_dhcp: false
+}}));
+const hasOp = (plan, action, cfg, sec, opt, val) => plan.netOps.some(op =>
+  (op.action || 'set') === action && op.cfg === cfg && op.sec === sec && op.opt === opt &&
+  (action === 'unset' || JSON.stringify(op.val) === JSON.stringify(val))
+);
+assert.ok(hasOp(bypassPlan, 'set', 'network', 'lan', 'gateway', '192.168.10.1'));
+assert.ok(hasOp(bypassPlan, 'set', 'network', 'lan', 'dns', ['192.168.10.1']));
+assert.ok(hasOp(bypassPlan, 'set', 'dhcp', 'lan', 'ignore', '1'));
+assert.ok(hasOp(bypassPlan, 'set', 'dhcp', 'lan', 'ra', 'disabled'));
+assert.ok(hasOp(bypassPlan, 'set', 'dhcp', 'lan', 'dhcpv6', 'disabled'));
+assert.ok(hasOp(bypassPlan, 'set', 'dhcp', 'lan', 'ndp', 'disabled'));
+assert.ok(hasOp(bypassPlan, 'set', 'network', 'wan6', 'disabled', '1'));
+assert.strictEqual(bypassPlan.safePayload.mark_done, false, 'Track A owns completed/role when netOps non-empty');
+assert.ok(hasOp(bypassPlan, 'set', 'zwrt_wizard', 'main', 'role', 'bypass'));
+assert.ok(hasOp(bypassPlan, 'set', 'zwrt_wizard', 'main', 'completed', '1'));
+
+// Clearing lan_dns in bypass emits explicit unset
+const origBypass = Object.assign({{}}, baseOrig, {{
+  role: 'bypass',
+  lan: Object.assign({{}}, baseOrig.lan, {{ dhcp_enabled: false, gateway: '192.168.10.1', dns: '192.168.10.1', ra: 'disabled', dhcpv6: 'disabled', ndp: 'disabled' }})
+}});
+const clearDnsPlan = mod.buildPlan(origBypass, makeDraft({{
+  role: 'bypass', lan_gateway: '192.168.10.1', lan_dns: '', lan_dhcp: false
+}}));
+assert.ok(hasOp(clearDnsPlan, 'unset', 'network', 'lan', 'dns'));
+
+// Switching back from bypass to main clears lan.gateway and lan.dns
+const backMainPlan = mod.buildPlan(origBypass, makeDraft({{
+  role: 'main', lan_dhcp: true, ipv6_mode: 'auto'
+}}));
+assert.ok(hasOp(backMainPlan, 'unset', 'network', 'lan', 'gateway'));
+assert.ok(hasOp(backMainPlan, 'unset', 'network', 'lan', 'dns'));
+assert.ok(hasOp(backMainPlan, 'set', 'dhcp', 'lan', 'ra', 'server'));
+assert.ok(hasOp(backMainPlan, 'set', 'dhcp', 'lan', 'dhcpv6', 'server'));
+
+// 2) Main mode: disabling LAN DHCP still suppresses odhcpd RA/DHCPv6/NDP
+const mainNoDhcp = mod.buildPlan(baseOrig, makeDraft({{ role: 'main', lan_dhcp: false }}));
+assert.ok(hasOp(mainNoDhcp, 'set', 'dhcp', 'lan', 'ignore', '1'));
+assert.ok(hasOp(mainNoDhcp, 'set', 'dhcp', 'lan', 'ra', 'disabled'));
+assert.ok(hasOp(mainNoDhcp, 'set', 'dhcp', 'lan', 'dhcpv6', 'disabled'));
+assert.ok(hasOp(mainNoDhcp, 'set', 'dhcp', 'lan', 'ndp', 'disabled'));
+
+// 3) wan.dns set & clear + IPv6 relay + has_wan6=false guard
+const dnsPlan = mod.buildPlan(baseOrig, makeDraft({{ wan_dns: '223.5.5.5, 119.29.29.29', ipv6_mode: 'relay' }}));
+assert.ok(hasOp(dnsPlan, 'set', 'network', 'wan', 'dns', ['223.5.5.5', '119.29.29.29']));
+assert.ok(hasOp(dnsPlan, 'set', 'network', 'wan', 'peerdns', '0'));
+assert.ok(hasOp(dnsPlan, 'set', 'dhcp', 'lan', 'ra', 'relay'));
+assert.ok(hasOp(dnsPlan, 'set', 'dhcp', 'lan', 'dhcpv6', 'relay'));
+assert.ok(hasOp(dnsPlan, 'set', 'dhcp', 'lan', 'ndp', 'relay'));
+
+const origWithWanDns = Object.assign({{}}, baseOrig, {{
+  wan: Object.assign({{}}, baseOrig.wan, {{ dns: '223.5.5.5', peerdns: false }}),
+  ipv6: Object.assign({{}}, baseOrig.ipv6, {{ has_wan6: false }})
+}});
+const clearWanDnsPlan = mod.buildPlan(origWithWanDns, makeDraft({{ wan_dns: '', ipv6_mode: 'disabled' }}));
+assert.ok(hasOp(clearWanDnsPlan, 'unset', 'network', 'wan', 'dns'));
+assert.ok(hasOp(clearWanDnsPlan, 'set', 'network', 'wan', 'peerdns', '1'));
+assert.ok(!clearWanDnsPlan.netOps.some(op => op.sec === 'wan6'), 'must not touch wan6 when has_wan6 is false');
+
+// 4) Wi-Fi encryption none -> unset key + radio country/channel/htmode only on changed radio
+const wifiDraft = makeDraft();
+wifiDraft.wifi[1].encryption = 'none';
+wifiDraft.radios[0].htmode = 'HE160';
+wifiDraft.radios[0].channel = '149';
+const wifiPlan = mod.buildPlan(baseOrig, wifiDraft);
+assert.ok(hasOp(wifiPlan, 'set', 'wireless', 'ap0', 'encryption', 'none'));
+assert.ok(hasOp(wifiPlan, 'unset', 'wireless', 'ap0', 'key'));
+assert.ok(hasOp(wifiPlan, 'set', 'wireless', 'radio1', 'htmode', 'HE160'));
+assert.ok(hasOp(wifiPlan, 'set', 'wireless', 'radio1', 'channel', '149'));
+assert.ok(!wifiPlan.netOps.some(op => op.sec === 'radio0'), 'unchanged radio0 must not be touched');
+
+// 5) Topology preview in bypass mode shows upstream gateway & role
+const bypassTopo = mod.computeTopologyModel(baseOrig, makeDraft({{ role: 'bypass', lan_gateway: '192.168.10.1', lan_dhcp: false }}));
+assert.ok(bypassTopo.uplinks[0].label.includes('上级主路由'));
+const bypassSvg = mod.renderTopologySvg(bypassTopo);
+assert.ok(bypassSvg.includes('192.168.10.1') && bypassSvg.includes('旁路由') && !bypassSvg.includes('NaN'));
+
+// 6) RF-1 Track A event race: applyAll() MUST NOT fire onComplete before uci-applied; uci-rollback suppresses it
+(async () => {{
+  let doneCount = 0;
+  await mod.open({{ onComplete: () => {{ doneCount++; }} }});
+  // Navigate to step 5 (confirm) after modifying LAN IP via buildPlan hook: force a Track A op via step click
+  const stepBtns = [];
+  const collectBtns = (n) => {{
+    if (n && n.attrs && n.attrs['data-idx'] != null) stepBtns.push(n);
+    for (const c of (n && n.children || [])) collectBtns(c);
+  }};
+  collectBtns(global.document.body);
+  // Switch role to bypass via step 0 role button if present, or jump directly using _applyTrackA test helper
+  assert.strictEqual(typeof mod._applyTrackA, 'function', 'expose _applyTrackA for deterministic Track A event test');
+  await mod._applyTrackA(bypassPlan.netOps, {{ onComplete: () => {{ doneCount++; }} }});
+  assert.strictEqual(applyCalls, 1);
+  assert.strictEqual(doneCount, 0, 'onComplete MUST NOT fire before uci-applied');
+  global.document.dispatchEvent({{ type: 'uci-rollback' }});
+  assert.strictEqual(doneCount, 0, 'onComplete MUST NOT fire on uci-rollback');
+  assert.ok(toasts.some(t => t.msg.includes('回滚')));
+  // Second run: uci-applied fires -> onComplete executes exactly once
+  await mod._applyTrackA(bypassPlan.netOps, {{ onComplete: () => {{ doneCount++; }} }});
+  assert.strictEqual(doneCount, 0);
+  global.document.dispatchEvent({{ type: 'uci-applied' }});
+  global.document.dispatchEvent({{ type: 'uci-applied' }});
+  assert.strictEqual(doneCount, 1, 'onComplete fires once on uci-applied');
+  console.log('wizard-v120-ok');
+}})().catch(err => {{ console.error(err); process.exit(1); }});
+"""
+        res = subprocess.run([NODE, "-e", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("wizard-v120-ok", res.stdout)
 
 
 if __name__ == "__main__":

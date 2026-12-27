@@ -49,6 +49,38 @@ var TIMEZONES = [
 	{ zonename: 'UTC', timezone: 'UTC', label: '协调世界时 (UTC)' }
 ];
 
+var ROLE_OPTS = [
+	{ id: 'main',   title: '主路由模式', short: '主路由', desc: '直接拨号/接光猫，分配 LAN DHCP 与 IPv6' },
+	{ id: 'bypass', title: '旁路由 / 网关', short: '旁路由', desc: '作为局域网旁路网关，自动关闭 DHCP 与 IPv6 RA' },
+	{ id: 'ap',     title: '纯无线 AP', short: '无线 AP', desc: '作为有线回程无线接入点，关闭 DHCP/RA 专注 Wi-Fi' }
+];
+
+var ENCRYPTION_OPTS = [
+	{ value: 'sae-mixed', label: 'WPA2/WPA3 混合 (sae-mixed · 推荐)' },
+	{ value: 'psk2',      label: 'WPA2-PSK (psk2 · 最佳兼容)' },
+	{ value: 'sae',       label: '仅 WPA3-SAE (sae)' },
+	{ value: 'none',      label: '开放无密码 (none)' }
+];
+
+var COUNTRY_OPTS = [
+	{ value: 'CN', label: '中国 (CN · 推荐)' },
+	{ value: 'US', label: '美国 (US)' },
+	{ value: 'JP', label: '日本 (JP)' },
+	{ value: '00', label: '通用默认 (00)' }
+];
+
+var CHANNEL_BY_BAND = {
+	'2g': [ 'auto', '1', '6', '11' ],
+	'5g': [ 'auto', '36', '40', '44', '48', '149', '153', '157', '161' ],
+	'6g': [ 'auto' ]
+};
+
+var HTMODE_BY_BAND = {
+	'2g': [ 'HE20', 'HE40', 'HT20', 'HT40' ],
+	'5g': [ 'HE80', 'HE160', 'VHT80', 'VHT160', 'EHT160' ],
+	'6g': [ 'HE160', 'EHT160', 'EHT320' ]
+};
+
 function validIpv4(ip) {
 	var parts = String(ip || '').trim().split('.');
 	if (parts.length !== 4) return false;
@@ -58,6 +90,49 @@ function validIpv4(ip) {
 		if (n < 0 || n > 255) return false;
 	}
 	return true;
+}
+
+function validIpv6(ip) {
+	var s = String(ip || '').trim().toLowerCase();
+	if (!s || s.indexOf(':') < 0 || s.indexOf(':::') >= 0) return false;
+	if (!/^[0-9a-f:]+$/.test(s)) return false;
+	var halves = s.split('::');
+	if (halves.length > 2) return false;
+	var groups = 0;
+	for (var i = 0; i < halves.length; i++) {
+		if (!halves[i]) continue;
+		var segs = halves[i].split(':');
+		for (var j = 0; j < segs.length; j++) {
+			if (!/^[0-9a-f]{1,4}$/.test(segs[j])) return false;
+			groups++;
+		}
+	}
+	return halves.length === 2 ? groups < 8 : groups === 8;
+}
+
+function validIpToken(tok) {
+	return validIpv4(tok) || validIpv6(tok);
+}
+
+function parseDnsList(raw) {
+	var s = String(raw || '').trim();
+	if (!s) return [];
+	return s.split(/[\s,;]+/).filter(Boolean);
+}
+
+function sameList(a, b) {
+	if (a.length !== b.length) return false;
+	for (var i = 0; i < a.length; i++) {
+		if (a[i] !== b[i]) return false;
+	}
+	return true;
+}
+
+function encShort(enc) {
+	if (enc === 'none') return '开放';
+	if (enc === 'sae') return 'WPA3';
+	if (enc === 'sae-mixed') return 'WPA2/3';
+	return 'WPA2';
 }
 
 function escHtml(s) {
@@ -114,28 +189,54 @@ function computeTopologyModel(orig, draft) {
 	var sysO = o.system || {};
 	var lanO = o.lan || {};
 	var wanO = o.wan || {};
+	var ipv6O = o.ipv6 || {};
 	var cap = o.capabilities || {};
 	var modO = o.modem || {};
 	var ledO = o.led || {};
 	var fanO = o.fan || {};
 	var wifiO = Array.isArray(o.wifi) ? o.wifi : [];
+	var radiosO = Array.isArray(o.radios) ? o.radios : [];
 	var d = (draft && typeof draft === 'object') ? draft : null;
+
+	var origRole = String(o.role || 'main');
+	var role = String((d && d.role) || origRole || 'main');
+	var isSecondary = (role === 'bypass' || role === 'ap');
+	var roleShort = role === 'bypass' ? '旁路由' : (role === 'ap' ? '无线 AP' : '主路由');
 
 	var wanProto = String((d ? d.wan_proto : wanO.proto) || 'dhcp').toLowerCase();
 	var wanUser = d ? String(d.wan_user || '') : String(wanO.username || '');
 	var wanIp = d ? String(d.wan_ip || '') : String(wanO.ipaddr || '');
-	var wanChanged = !!(d && (
-		d.wan_proto !== wanO.proto ||
-		(d.wan_proto === 'pppoe' && (d.wan_user !== wanO.username || !!d.wan_pass)) ||
-		(d.wan_proto === 'static' && (d.wan_ip !== wanO.ipaddr || d.wan_mask !== wanO.netmask || d.wan_gw !== wanO.gateway))
-	));
-	var wanSub = wanProto === 'static'
-		? (wanIp || '待填静态 IP')
-		: (wanProto === 'pppoe' ? (wanUser ? ('账号 ' + clipText(wanUser, 12)) : 'PPPoE 拨号') : '自动获取 IP');
+	var wanDns = d ? String(d.wan_dns || '') : String(wanO.dns || '');
+	var ipv6Mode = d ? String(d.ipv6_mode || 'auto') : String(ipv6O.mode || 'auto');
+	var lanGw = d ? String(d.lan_gateway || '') : String(lanO.gateway || '');
+	var lanDns = d ? String(d.lan_dns || '') : String(lanO.dns || '');
 
-	var uplinks = [
-		{ id: 'wan', label: '有线 WAN · ' + wanProto.toUpperCase(), sub: wanSub, changed: wanChanged }
-	];
+	var uplinks = [];
+	if (isSecondary) {
+		var gwChg = !!(d && (role !== origRole || lanGw !== String(lanO.gateway || '') || !sameList(parseDnsList(lanDns), parseDnsList(lanO.dns))));
+		uplinks.push({
+			id: 'upstream',
+			label: '上级主路由 · ' + (role === 'ap' ? 'AP 回程' : '旁路网关'),
+			sub: lanGw ? ('网关 ' + lanGw) : '待填上级网关',
+			changed: gwChg
+		});
+	} else {
+		var wanChanged = !!(d && (
+			role !== origRole ||
+			d.wan_proto !== wanO.proto ||
+			!sameList(parseDnsList(wanDns), parseDnsList(wanO.dns)) ||
+			ipv6Mode !== String(ipv6O.mode || 'auto') ||
+			(d.wan_proto === 'pppoe' && (d.wan_user !== wanO.username || !!d.wan_pass)) ||
+			(d.wan_proto === 'static' && (d.wan_ip !== wanO.ipaddr || d.wan_mask !== wanO.netmask || d.wan_gw !== wanO.gateway))
+		));
+		var wanSub = wanProto === 'static'
+			? (wanIp || '待填静态 IP')
+			: (wanProto === 'pppoe' ? (wanUser ? ('账号 ' + clipText(wanUser, 12)) : 'PPPoE 拨号') : '自动获取 IP');
+		if (ipv6Mode === 'disabled') wanSub += ' · IPv6 关';
+		else if (ipv6Mode === 'relay') wanSub += ' · IPv6 中继';
+		else if (parseDnsList(wanDns).length) wanSub += ' · 自定 DNS';
+		uplinks.push({ id: 'wan', label: '有线 WAN · ' + wanProto.toUpperCase(), sub: wanSub, changed: wanChanged });
+	}
 
 	if (cap.modem) {
 		var autoApn = d ? !!d.modem_auto_apn : (modO.auto_apn !== false);
@@ -153,24 +254,42 @@ function computeTopologyModel(orig, draft) {
 	var lanIp = (d && d.lan_ip != null) ? String(d.lan_ip) : String(lanO.ipaddr || '192.168.1.1');
 	var lanMask = (d && d.lan_mask != null) ? String(d.lan_mask) : String(lanO.netmask || '255.255.255.0');
 	var lanIpValid = validIpv4(lanIp);
-	var dhcpEnabled = d ? !!d.lan_dhcp : (lanO.dhcp_enabled !== false);
-	var lanChanged = !!(d && (lanIp !== lanO.ipaddr || lanMask !== lanO.netmask || dhcpEnabled !== (lanO.dhcp_enabled !== false)));
+	var dhcpEnabled = isSecondary ? false : (d ? !!d.lan_dhcp : (lanO.dhcp_enabled !== false));
+	var lanChanged = !!(d && (
+		role !== origRole ||
+		lanIp !== lanO.ipaddr ||
+		lanMask !== lanO.netmask ||
+		dhcpEnabled !== (lanO.dhcp_enabled !== false)
+	));
 
 	var fanMode = d ? String(d.fan_mode || 'auto') : String(fanO.mode || 'auto');
 	var ledEn = d ? !!d.led_enabled : !!ledO.enabled;
 	var ledSt = d ? String(d.led_start || '23:00') : String(ledO.start_time || '23:00');
 	var ledEd = d ? String(d.led_end || '07:00') : String(ledO.end_time || '07:00');
 
-	var hwTags = [];
+	var hwTags = [ roleShort ];
 	if (cap.fan) hwTags.push('风扇 ' + fanMode);
 	if (cap.led) hwTags.push(ledEn ? ('熄灯 ' + ledSt + '-' + ledEd) : 'LED 常亮');
 
+	var radioMap = {};
+	var radioSrc = (d && Array.isArray(d.radios)) ? d.radios : radiosO;
+	var radioChanged = false;
+	for (var ri = 0; ri < radioSrc.length; ri++) {
+		var rd = radioSrc[ri] || {};
+		var ord = radiosO[ri] || {};
+		radioMap[rd.device] = rd;
+		if (d && (rd.country !== ord.country || rd.channel !== ord.channel || rd.htmode !== ord.htmode))
+			radioChanged = true;
+	}
+
 	var routerChanged = !!(d && (
+		role !== origRole ||
 		hostname !== (sysO.hostname || 'ZWRT') ||
 		d.zonename !== sysO.zonename ||
 		d.timezone !== sysO.timezone ||
 		!!d.password ||
 		lanChanged ||
+		radioChanged ||
 		(cap.fan && fanMode !== (fanO.mode || 'auto')) ||
 		(cap.led && (ledEn !== !!ledO.enabled || ledSt !== (ledO.start_time || '23:00') || ledEd !== (ledO.end_time || '07:00')))
 	));
@@ -180,7 +299,7 @@ function computeTopologyModel(orig, draft) {
 			id: 'lan',
 			kind: 'lan',
 			label: '有线 LAN 子网',
-			sub: (lanIpValid ? lanIp : '⚠ IP 格式待完善') + (dhcpEnabled ? ' · DHCP 开' : ' · DHCP 关'),
+			sub: (lanIpValid ? lanIp : '⚠ IP 格式待完善') + (dhcpEnabled ? ' · DHCP 开' : ' · DHCP/RA 关'),
 			disabled: false,
 			hidden: false,
 			keyChanged: false,
@@ -194,11 +313,14 @@ function computeTopologyModel(orig, draft) {
 	for (var i = 0; i < shownWifi; i++) {
 		var w = wifiSrc[i] || {};
 		var ow = wifiO[i] || {};
-		var keyChg = !!(d && w.new_key);
-		var wChg = !!(d && (w.ssid !== ow.ssid || keyChg || !!w.hidden !== !!ow.hidden || !!w.disabled !== !!ow.disabled));
+		var wRadio = radioMap[w.device] || {};
+		var keyChg = !!(d && w.new_key && w.encryption !== 'none');
+		var wChg = !!(d && (w.ssid !== ow.ssid || keyChg || (w.encryption && ow.encryption && w.encryption !== ow.encryption) || !!w.hidden !== !!ow.hidden || !!w.disabled !== !!ow.disabled));
 		var tags = [];
 		if (w.disabled) tags.push('已停用');
 		else {
+			if (wRadio.htmode) tags.push(wRadio.htmode);
+			if (w.encryption) tags.push(encShort(w.encryption));
 			if (w.hidden) tags.push('隐藏');
 			if (keyChg) tags.push('已设新密');
 		}
@@ -220,7 +342,7 @@ function computeTopologyModel(orig, draft) {
 		for (var j = 3; j < wifiSrc.length; j++) {
 			var ew = wifiSrc[j] || {};
 			var eow = wifiO[j] || {};
-			if (d && (ew.ssid !== eow.ssid || !!ew.new_key || !!ew.hidden !== !!eow.hidden || !!ew.disabled !== !!eow.disabled))
+			if (d && (ew.ssid !== eow.ssid || !!ew.new_key || ew.encryption !== eow.encryption || !!ew.hidden !== !!eow.hidden || !!ew.disabled !== !!eow.disabled))
 				extraChg = true;
 		}
 		downlinks.push({
@@ -237,10 +359,13 @@ function computeTopologyModel(orig, draft) {
 	}
 
 	return {
+		role: role,
 		uplinks: uplinks,
 		router: {
 			hostname: hostname,
 			model: String(sysO.model || 'ZWRT Router'),
+			role: role,
+			roleShort: roleShort,
 			lanIp: lanIp,
 			lanMask: lanMask,
 			lanIpValid: lanIpValid,
@@ -331,7 +456,7 @@ function ensureStyle() {
 	var link = document.createElement('link');
 	link.id = 'zwrt-wizard-css';
 	link.rel = 'stylesheet';
-	link.href = L.resource('zwrt-wizard/wizard.css') + '?v=1.1.0';
+	link.href = L.resource('zwrt-wizard/wizard.css') + '?v=1.2.0';
 	document.head.appendChild(link);
 }
 
@@ -340,6 +465,14 @@ function buildPlan(orig, draft) {
 	var trackA = [];
 	var safePayload = { mark_done: true };
 	var netOps = [];
+	var lanO = orig.lan || {};
+	var wanO = orig.wan || {};
+	var ipv6O = orig.ipv6 || {};
+	var origRole = String(orig.role || 'main');
+	var role = String(draft.role || origRole || 'main');
+	var isSecondary = (role === 'bypass' || role === 'ap');
+	var hasWan6 = !!ipv6O.has_wan6;
+	var origIpv6Mode = String(ipv6O.mode || 'auto');
 
 	if (draft.hostname && draft.hostname !== orig.system.hostname) {
 		trackB.push('主机名：' + orig.system.hostname + ' → ' + draft.hostname);
@@ -355,71 +488,211 @@ function buildPlan(orig, draft) {
 		trackB.push('更新管理员 root 登录密码');
 		safePayload.password = draft.password;
 	}
-	if (orig.capabilities.modem && (draft.modem_auto_apn !== orig.modem.auto_apn || draft.modem_apn !== orig.modem.apn)) {
+	if (orig.capabilities && orig.capabilities.modem && (draft.modem_auto_apn !== orig.modem.auto_apn || draft.modem_apn !== orig.modem.apn)) {
 		trackB.push('5G APN：' + (draft.modem_auto_apn ? '自动识别' : (draft.modem_apn || '默认')));
 		safePayload.modem = { auto_apn: !!draft.modem_auto_apn, apn: draft.modem_apn || '' };
 	}
-	if (orig.capabilities.led && (draft.led_enabled !== orig.led.enabled || draft.led_start !== orig.led.start_time || draft.led_end !== orig.led.end_time)) {
+	if (orig.capabilities && orig.capabilities.led && (draft.led_enabled !== orig.led.enabled || draft.led_start !== orig.led.start_time || draft.led_end !== orig.led.end_time)) {
 		trackB.push('夜间熄灯：' + (draft.led_enabled ? (draft.led_start + ' – ' + draft.led_end) : '关闭定时'));
 		safePayload.led = { enabled: !!draft.led_enabled, start_time: draft.led_start, end_time: draft.led_end };
 	}
-	if (orig.capabilities.fan && draft.fan_mode !== orig.fan.mode) {
+	if (orig.capabilities && orig.capabilities.fan && draft.fan_mode !== orig.fan.mode) {
 		trackB.push('风扇模式：' + draft.fan_mode);
 		safePayload.fan = { mode: draft.fan_mode };
 	}
 
-	if (draft.wan_proto !== orig.wan.proto ||
-		(draft.wan_proto === 'pppoe' && (draft.wan_user !== orig.wan.username || draft.wan_pass)) ||
-		(draft.wan_proto === 'static' && (draft.wan_ip !== orig.wan.ipaddr || draft.wan_mask !== orig.wan.netmask || draft.wan_gw !== orig.wan.gateway))) {
-		trackA.push('WAN 上网方式：' + draft.wan_proto.toUpperCase());
-		netOps.push({ cfg: 'network', sec: 'wan', opt: 'proto', val: draft.wan_proto });
-		if (draft.wan_proto === 'pppoe') {
-			netOps.push({ cfg: 'network', sec: 'wan', opt: 'username', val: draft.wan_user });
-			if (draft.wan_pass)
-				netOps.push({ cfg: 'network', sec: 'wan', opt: 'password', val: draft.wan_pass });
-		} else if (draft.wan_proto === 'static') {
-			netOps.push({ cfg: 'network', sec: 'wan', opt: 'ipaddr', val: draft.wan_ip });
-			netOps.push({ cfg: 'network', sec: 'wan', opt: 'netmask', val: draft.wan_mask });
-			if (draft.wan_gw)
-				netOps.push({ cfg: 'network', sec: 'wan', opt: 'gateway', val: draft.wan_gw });
+	if (role !== origRole) {
+		var rName = role === 'bypass' ? '旁路由 / 网关' : (role === 'ap' ? '纯无线 AP' : '主路由模式');
+		trackA.push('运行模式切换：' + rName);
+	}
+
+	if (isSecondary) {
+		var gw = String(draft.lan_gateway || '').trim();
+		if (gw && gw !== String(lanO.gateway || '')) {
+			trackA.push('上级网关 (LAN Gateway)：' + gw);
+			netOps.push({ action: 'set', cfg: 'network', sec: 'lan', opt: 'gateway', val: gw });
+		}
+		var newLanDns = parseDnsList(draft.lan_dns);
+		var oldLanDns = parseDnsList(lanO.dns);
+		if (!sameList(newLanDns, oldLanDns)) {
+			if (newLanDns.length) {
+				trackA.push('LAN 上游 DNS：' + newLanDns.join(', '));
+				netOps.push({ action: 'set', cfg: 'network', sec: 'lan', opt: 'dns', val: newLanDns });
+			} else {
+				trackA.push('清除 LAN 自定义 DNS');
+				netOps.push({ action: 'unset', cfg: 'network', sec: 'lan', opt: 'dns' });
+			}
+		}
+		if (hasWan6 && !ipv6O.wan6_disabled) {
+			trackA.push('关闭 WAN6 接口（旁路由/AP 模式）');
+			netOps.push({ action: 'set', cfg: 'network', sec: 'wan6', opt: 'disabled', val: '1' });
+		}
+	} else {
+		if (String(lanO.gateway || '')) {
+			trackA.push('清除旁路由遗留 LAN 网关');
+			netOps.push({ action: 'unset', cfg: 'network', sec: 'lan', opt: 'gateway' });
+		}
+		if (parseDnsList(lanO.dns).length) {
+			trackA.push('清除旁路由遗留 LAN DNS');
+			netOps.push({ action: 'unset', cfg: 'network', sec: 'lan', opt: 'dns' });
+		}
+		if (draft.wan_proto !== wanO.proto ||
+			(draft.wan_proto === 'pppoe' && (draft.wan_user !== wanO.username || draft.wan_pass)) ||
+			(draft.wan_proto === 'static' && (draft.wan_ip !== wanO.ipaddr || draft.wan_mask !== wanO.netmask || draft.wan_gw !== wanO.gateway))) {
+			trackA.push('WAN 上网方式：' + draft.wan_proto.toUpperCase());
+			netOps.push({ action: 'set', cfg: 'network', sec: 'wan', opt: 'proto', val: draft.wan_proto });
+			if (draft.wan_proto === 'pppoe') {
+				netOps.push({ action: 'set', cfg: 'network', sec: 'wan', opt: 'username', val: draft.wan_user });
+				if (draft.wan_pass)
+					netOps.push({ action: 'set', cfg: 'network', sec: 'wan', opt: 'password', val: draft.wan_pass });
+			} else if (draft.wan_proto === 'static') {
+				netOps.push({ action: 'set', cfg: 'network', sec: 'wan', opt: 'ipaddr', val: draft.wan_ip });
+				netOps.push({ action: 'set', cfg: 'network', sec: 'wan', opt: 'netmask', val: draft.wan_mask });
+				if (draft.wan_gw)
+					netOps.push({ action: 'set', cfg: 'network', sec: 'wan', opt: 'gateway', val: draft.wan_gw });
+			}
+		}
+		var newWanDns = parseDnsList(draft.wan_dns);
+		var oldWanDns = parseDnsList(wanO.dns);
+		if (!sameList(newWanDns, oldWanDns)) {
+			if (newWanDns.length) {
+				trackA.push('WAN 自定义 DNS：' + newWanDns.join(', '));
+				netOps.push({ action: 'set', cfg: 'network', sec: 'wan', opt: 'dns', val: newWanDns });
+				if (draft.wan_proto !== 'static')
+					netOps.push({ action: 'set', cfg: 'network', sec: 'wan', opt: 'peerdns', val: '0' });
+			} else {
+				trackA.push('恢复 WAN 自动获取运营商 DNS');
+				netOps.push({ action: 'unset', cfg: 'network', sec: 'wan', opt: 'dns' });
+				if (draft.wan_proto !== 'static' && (wanO.peerdns === false || oldWanDns.length > 0))
+					netOps.push({ action: 'set', cfg: 'network', sec: 'wan', opt: 'peerdns', val: '1' });
+			}
 		}
 	}
 
-	for (var i = 0; i < draft.wifi.length; i++) {
-		var w = draft.wifi[i];
-		var ow = orig.wifi[i];
+	if (draft.lan_ip !== lanO.ipaddr || draft.lan_mask !== lanO.netmask) {
+		trackA.push('LAN 地址：' + draft.lan_ip + ' / ' + draft.lan_mask);
+		netOps.push({ action: 'set', cfg: 'network', sec: 'lan', opt: 'ipaddr', val: draft.lan_ip });
+		netOps.push({ action: 'set', cfg: 'network', sec: 'lan', opt: 'netmask', val: draft.lan_mask });
+	}
+
+	var effLanDhcp = isSecondary ? false : !!draft.lan_dhcp;
+	var origLanDhcp = (lanO.dhcp_enabled !== false);
+	if (effLanDhcp !== origLanDhcp) {
+		trackA.push('LAN DHCP 服务：' + (effLanDhcp ? '开启' : '关闭'));
+		netOps.push({ action: 'set', cfg: 'dhcp', sec: 'lan', opt: 'ignore', val: effLanDhcp ? '0' : '1' });
+	}
+
+	if (!effLanDhcp) {
+		var needOdhcpdOff = (lanO.ra !== 'disabled' || lanO.dhcpv6 !== 'disabled' || lanO.ndp !== 'disabled');
+		if (needOdhcpdOff) {
+			trackA.push('自动关闭 odhcpd (IPv6 RA / DHCPv6 / NDP) 防止劫持局域网');
+			if (lanO.ra !== 'disabled')
+				netOps.push({ action: 'set', cfg: 'dhcp', sec: 'lan', opt: 'ra', val: 'disabled' });
+			if (lanO.dhcpv6 !== 'disabled')
+				netOps.push({ action: 'set', cfg: 'dhcp', sec: 'lan', opt: 'dhcpv6', val: 'disabled' });
+			if (lanO.ndp !== 'disabled')
+				netOps.push({ action: 'set', cfg: 'dhcp', sec: 'lan', opt: 'ndp', val: 'disabled' });
+		}
+	} else {
+		var wantV6 = String(draft.ipv6_mode || origIpv6Mode || 'auto');
+		var needV6Sync = (wantV6 !== origIpv6Mode || effLanDhcp !== origLanDhcp || role !== origRole);
+		if (needV6Sync) {
+			if (wantV6 === 'auto') {
+				trackA.push('IPv6 策略：自动原生 (DHCPv6 + RA)');
+				netOps.push({ action: 'set', cfg: 'dhcp', sec: 'lan', opt: 'ra', val: 'server' });
+				netOps.push({ action: 'set', cfg: 'dhcp', sec: 'lan', opt: 'dhcpv6', val: 'server' });
+				netOps.push({ action: 'unset', cfg: 'dhcp', sec: 'lan', opt: 'ndp' });
+				if (hasWan6) {
+					netOps.push({ action: 'set', cfg: 'network', sec: 'wan6', opt: 'disabled', val: '0' });
+					netOps.push({ action: 'set', cfg: 'network', sec: 'wan6', opt: 'proto', val: 'dhcpv6' });
+				}
+			} else if (wantV6 === 'relay') {
+				trackA.push('IPv6 策略：中继模式 (Relay)');
+				netOps.push({ action: 'set', cfg: 'dhcp', sec: 'lan', opt: 'ra', val: 'relay' });
+				netOps.push({ action: 'set', cfg: 'dhcp', sec: 'lan', opt: 'dhcpv6', val: 'relay' });
+				netOps.push({ action: 'set', cfg: 'dhcp', sec: 'lan', opt: 'ndp', val: 'relay' });
+				if (hasWan6)
+					netOps.push({ action: 'set', cfg: 'network', sec: 'wan6', opt: 'disabled', val: '0' });
+			} else if (wantV6 === 'disabled') {
+				trackA.push('IPv6 策略：关闭 LAN/WAN6 IPv6');
+				netOps.push({ action: 'set', cfg: 'dhcp', sec: 'lan', opt: 'ra', val: 'disabled' });
+				netOps.push({ action: 'set', cfg: 'dhcp', sec: 'lan', opt: 'dhcpv6', val: 'disabled' });
+				netOps.push({ action: 'set', cfg: 'dhcp', sec: 'lan', opt: 'ndp', val: 'disabled' });
+				if (hasWan6)
+					netOps.push({ action: 'set', cfg: 'network', sec: 'wan6', opt: 'disabled', val: '1' });
+			}
+		}
+	}
+
+	var draftWifi = Array.isArray(draft.wifi) ? draft.wifi : [];
+	var origWifi = Array.isArray(orig.wifi) ? orig.wifi : [];
+	for (var i = 0; i < draftWifi.length; i++) {
+		var w = draftWifi[i];
+		var ow = origWifi[i];
 		if (!ow) continue;
 		var changed = [];
 		if (w.ssid !== ow.ssid) {
 			changed.push('SSID=' + w.ssid);
-			netOps.push({ cfg: 'wireless', sec: w.section, opt: 'ssid', val: w.ssid });
+			netOps.push({ action: 'set', cfg: 'wireless', sec: w.section, opt: 'ssid', val: w.ssid });
 		}
-		if (w.new_key) {
+		var effEnc = String(w.encryption || ow.encryption || 'psk2');
+		var origEnc = String(ow.encryption || 'psk2');
+		if (effEnc !== origEnc) {
+			changed.push('加密=' + effEnc);
+			netOps.push({ action: 'set', cfg: 'wireless', sec: w.section, opt: 'encryption', val: effEnc });
+			if (effEnc === 'none')
+				netOps.push({ action: 'unset', cfg: 'wireless', sec: w.section, opt: 'key' });
+		}
+		if (w.new_key && effEnc !== 'none') {
 			changed.push('已更新密码');
-			netOps.push({ cfg: 'wireless', sec: w.section, opt: 'key', val: w.new_key });
-			if (!ow.encryption || ow.encryption === 'none')
-				netOps.push({ cfg: 'wireless', sec: w.section, opt: 'encryption', val: 'sae-mixed' });
+			netOps.push({ action: 'set', cfg: 'wireless', sec: w.section, opt: 'key', val: w.new_key });
+			if (origEnc === 'none' && effEnc === origEnc)
+				netOps.push({ action: 'set', cfg: 'wireless', sec: w.section, opt: 'encryption', val: 'sae-mixed' });
 		}
 		if (w.hidden !== ow.hidden) {
 			changed.push(w.hidden ? '隐藏广播' : '显示广播');
-			netOps.push({ cfg: 'wireless', sec: w.section, opt: 'hidden', val: w.hidden ? '1' : '0' });
+			netOps.push({ action: 'set', cfg: 'wireless', sec: w.section, opt: 'hidden', val: w.hidden ? '1' : '0' });
 		}
 		if (w.disabled !== ow.disabled) {
 			changed.push(w.disabled ? '停用' : '启用');
-			netOps.push({ cfg: 'wireless', sec: w.section, opt: 'disabled', val: w.disabled ? '1' : '0' });
+			netOps.push({ action: 'set', cfg: 'wireless', sec: w.section, opt: 'disabled', val: w.disabled ? '1' : '0' });
 		}
 		if (changed.length)
 			trackA.push('无线 ' + w.band + '：' + changed.join(' / '));
 	}
 
-	if (draft.lan_ip !== orig.lan.ipaddr || draft.lan_mask !== orig.lan.netmask) {
-		trackA.push('LAN 地址：' + draft.lan_ip + ' / ' + draft.lan_mask);
-		netOps.push({ cfg: 'network', sec: 'lan', opt: 'ipaddr', val: draft.lan_ip });
-		netOps.push({ cfg: 'network', sec: 'lan', opt: 'netmask', val: draft.lan_mask });
+	var draftRadios = Array.isArray(draft.radios) ? draft.radios : [];
+	var origRadios = Array.isArray(orig.radios) ? orig.radios : [];
+	for (var r = 0; r < draftRadios.length; r++) {
+		var dr = draftRadios[r];
+		var or = origRadios[r];
+		if (!or) continue;
+		var rChg = [];
+		if (dr.country !== or.country) {
+			if (dr.country) {
+				rChg.push('国家码=' + dr.country);
+				netOps.push({ action: 'set', cfg: 'wireless', sec: dr.device, opt: 'country', val: dr.country });
+			} else {
+				rChg.push('国家码=默认');
+				netOps.push({ action: 'unset', cfg: 'wireless', sec: dr.device, opt: 'country' });
+			}
+		}
+		if (dr.channel !== or.channel && dr.channel) {
+			rChg.push('信道=' + dr.channel);
+			netOps.push({ action: 'set', cfg: 'wireless', sec: dr.device, opt: 'channel', val: dr.channel });
+		}
+		if (dr.htmode !== or.htmode && dr.htmode) {
+			rChg.push('频宽=' + dr.htmode);
+			netOps.push({ action: 'set', cfg: 'wireless', sec: dr.device, opt: 'htmode', val: dr.htmode });
+		}
+		if (rChg.length)
+			trackA.push('射频 ' + dr.band + ' (' + dr.device + ')：' + rChg.join(' / '));
 	}
-	if (draft.lan_dhcp !== orig.lan.dhcp_enabled) {
-		trackA.push('LAN DHCP 服务：' + (draft.lan_dhcp ? '开启' : '关闭'));
-		netOps.push({ cfg: 'dhcp', sec: 'lan', opt: 'ignore', val: draft.lan_dhcp ? '0' : '1' });
+
+	if (netOps.length > 0 || role !== origRole) {
+		safePayload.mark_done = false;
+		netOps.push({ action: 'set', cfg: 'zwrt_wizard', sec: 'main', opt: 'role', val: role });
+		netOps.push({ action: 'set', cfg: 'zwrt_wizard', sec: 'main', opt: 'completed', val: '1' });
 	}
 
 	return {
@@ -440,6 +713,66 @@ var instance = baseclass.extend({
 	buildStepRailSvg: buildStepRailSvg,
 	computeTopologyModel: computeTopologyModel,
 	renderTopologySvg: renderTopologySvg,
+
+	_applyTrackA: function(netOps, opts) {
+		var self = this;
+		opts = opts || {};
+		var cfgs = [];
+		(netOps || []).forEach(function(op) {
+			if (cfgs.indexOf(op.cfg) < 0) cfgs.push(op.cfg);
+		});
+		return Promise.all(cfgs.map(function(c) { return uci.load(c); })).then(function() {
+			(netOps || []).forEach(function(op) {
+				if (op.action === 'unset') {
+					if (typeof uci.unset === 'function')
+						uci.unset(op.cfg, op.sec, op.opt);
+					else
+						uci.set(op.cfg, op.sec, op.opt, '');
+				} else {
+					uci.set(op.cfg, op.sec, op.opt, op.val);
+				}
+			});
+			return uci.save();
+		}).then(function() {
+			self._busy = false;
+			self.close();
+
+			var done = false;
+			var cleanup = function() {};
+			if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+				var onApplied = function() {
+					if (done) return;
+					done = true;
+					cleanup();
+					if (typeof opts.onComplete === 'function') opts.onComplete();
+				};
+				var onRollback = function() {
+					if (done) return;
+					done = true;
+					cleanup();
+					if (window.zwToast) window.zwToast('网络更改未确认，已由 LuCI 90 秒保护机制自动回滚', 'warn');
+				};
+				cleanup = function() {
+					document.removeEventListener('uci-applied', onApplied);
+					document.removeEventListener('uci-rollback', onRollback);
+				};
+				document.addEventListener('uci-applied', onApplied);
+				document.addEventListener('uci-rollback', onRollback);
+			}
+
+			try {
+				return Promise.resolve(ui.changes.apply(true)).catch(function(err) {
+					cleanup();
+					if (window.zwToast) window.zwToast('应用网络更改失败或已回滚：' + (err && err.message ? err.message : String(err)), 'error');
+					throw err;
+				});
+			} catch (err) {
+				cleanup();
+				if (window.zwToast) window.zwToast('启动 LuCI 回滚通道失败：' + (err && err.message ? err.message : String(err)), 'error');
+				return Promise.reject(err);
+			}
+		});
+	},
 
 	close: function() {
 		if (this._onKey) {
@@ -473,6 +806,7 @@ var instance = baseclass.extend({
 		var self = this;
 		var stepIdx = 0;
 		var draft = {
+			role: orig.role || 'main',
 			hostname: orig.system.hostname || 'ZWRT',
 			zonename: orig.system.zonename || 'Asia/Shanghai',
 			timezone: orig.system.timezone || 'CST-8',
@@ -484,15 +818,28 @@ var instance = baseclass.extend({
 			wan_ip: orig.wan.ipaddr || '',
 			wan_mask: orig.wan.netmask || '255.255.255.0',
 			wan_gw: orig.wan.gateway || '',
+			wan_dns: orig.wan.dns || '',
+			ipv6_mode: (orig.ipv6 && orig.ipv6.mode) || 'auto',
 			modem_auto_apn: orig.modem ? !!orig.modem.auto_apn : true,
 			modem_apn: (orig.modem && orig.modem.apn) || '',
 			unified_wifi_key: '',
+			radios: (orig.radios || []).map(function(r) {
+				return {
+					device: r.device,
+					band: r.band,
+					band_key: r.band_key || '2g',
+					country: r.country || '',
+					channel: r.channel || 'auto',
+					htmode: r.htmode || ''
+				};
+			}),
 			wifi: (orig.wifi || []).map(function(w) {
 				return {
 					section: w.section,
 					device: w.device,
 					band: w.band,
 					ssid: w.ssid,
+					encryption: w.encryption || 'psk2',
 					has_key: !!w.has_key,
 					new_key: '',
 					hidden: !!w.hidden,
@@ -502,6 +849,8 @@ var instance = baseclass.extend({
 			lan_ip: orig.lan.ipaddr || '192.168.1.1',
 			lan_mask: orig.lan.netmask || '255.255.255.0',
 			lan_dhcp: orig.lan.dhcp_enabled !== false,
+			lan_gateway: orig.lan.gateway || '',
+			lan_dns: orig.lan.dns || '',
 			led_enabled: !!(orig.led && orig.led.enabled),
 			led_start: (orig.led && orig.led.start_time) || '23:00',
 			led_end: (orig.led && orig.led.end_time) || '07:00',
@@ -589,23 +938,42 @@ var instance = baseclass.extend({
 				if (draft.password && draft.password.length < 6)
 					return '为保障安全，新管理员密码至少 6 位（留空则不修改）';
 			} else if (id === 'uplink') {
-				if (draft.wan_proto === 'static') {
-					if (!validIpv4(draft.wan_ip) || !validIpv4(draft.wan_mask))
-						return '静态 IP 模式下请填写合法的 IPv4 地址和子网掩码';
-					if (draft.wan_gw && !validIpv4(draft.wan_gw))
-						return '静态网关 IPv4 格式不正确';
+				if (draft.role === 'bypass' || draft.role === 'ap') {
+					if (!validIpv4(draft.lan_gateway))
+						return '旁路由 / AP 模式下必须填写合法的上级主路由网关 IPv4';
+					if (draft.lan_gateway === draft.lan_ip)
+						return '上级主路由网关不能与本机 LAN IP 相同';
+					var ldns = parseDnsList(draft.lan_dns);
+					if (ldns.length > 3 || ldns.some(function(x) { return !validIpToken(x); }))
+						return 'LAN 上游 DNS 格式无效（最多 3 个合法 IPv4/IPv6，空格或逗号分隔）';
+				} else {
+					if (draft.wan_proto === 'static') {
+						if (!validIpv4(draft.wan_ip) || !validIpv4(draft.wan_mask))
+							return '静态 IP 模式下请填写合法的 IPv4 地址和子网掩码';
+						if (draft.wan_gw && !validIpv4(draft.wan_gw))
+							return '静态网关 IPv4 格式不正确';
+					}
+					var wdns = parseDnsList(draft.wan_dns);
+					if (wdns.length > 3 || wdns.some(function(x) { return !validIpToken(x); }))
+						return 'WAN 自定义 DNS 格式无效（最多 3 个合法 IPv4/IPv6，空格或逗号分隔）';
 				}
 			} else if (id === 'wifi') {
 				for (var i = 0; i < draft.wifi.length; i++) {
 					var w = draft.wifi[i];
 					if (!w.ssid || w.ssid.length > 32)
 						return w.band + ' 的 Wi-Fi 名称长度需为 1–32 字符';
-					if (w.new_key && (w.new_key.length < 8 || w.new_key.length > 63))
-						return w.band + ' 的新无线密码长度需为 8–63 位';
+					if (w.encryption !== 'none') {
+						if (!w.has_key && !w.new_key)
+							return w.band + ' 启用加密时需设置 8–63 位无线密码';
+						if (w.new_key && (w.new_key.length < 8 || w.new_key.length > 63))
+							return w.band + ' 的新无线密码长度需为 8–63 位';
+					}
 				}
 			} else if (id === 'lan') {
 				if (!validIpv4(draft.lan_ip) || !validIpv4(draft.lan_mask))
 					return '请填写合法的 LAN IPv4 地址与子网掩码';
+				if ((draft.role === 'bypass' || draft.role === 'ap') && draft.lan_gateway && draft.lan_ip === draft.lan_gateway)
+					return '本机 LAN IP 不能与上级主路由网关地址冲突';
 			}
 			return null;
 		}
@@ -665,12 +1033,32 @@ var instance = baseclass.extend({
 				if (orig.capabilities.led) capPills.push(E('span', { 'class': 'zwz-pill' }, '支持 LED 夜间熄灯'));
 				if (orig.capabilities.fan) capPills.push(E('span', { 'class': 'zwz-pill' }, '支持温控风扇'));
 
+				var roleGrid = E('div', { 'class': 'zwz-role-grid' }, ROLE_OPTS.map(function(ro) {
+					return E('button', {
+						'type': 'button',
+						'class': 'zwz-role-btn' + (draft.role === ro.id ? ' is-active' : ''),
+						'click': function() {
+							draft.role = ro.id;
+							if (ro.id === 'bypass' || ro.id === 'ap') {
+								draft.lan_dhcp = false;
+							} else if (orig.lan.dhcp_enabled !== false) {
+								draft.lan_dhcp = true;
+							}
+							renderStep();
+						}
+					}, [
+						E('strong', {}, ro.title),
+						E('span', {}, ro.desc)
+					]);
+				}));
+
 				stepBody.appendChild(E('div', { 'class': 'zwz-welcome' }, [
-					E('p', { 'class': 'zwz-lead' }, '欢迎使用 ZWRT 极光路由系统。向导将用 6 个清晰步骤协助完成初始网络、无线与硬件偏好配置。'),
+					E('p', { 'class': 'zwz-lead' }, '欢迎使用 ZWRT 极光路由系统。先选择部署角色，向导将用 6 步完成网络、无线与硬件偏好配置。'),
 					E('div', { 'class': 'zwz-pills' }, capPills),
+					roleGrid,
 					E('div', { 'class': 'zwz-safety-box' }, [
 						E('strong', {}, '双轨安全回滚保护'),
-						E('p', {}, '系统安全项先落盘；LAN IP、WAN 拨号与 Wi-Fi 密码走 LuCI 原生 90 秒自动回滚通道——即使误改失联也会在 90 秒后自动恢复。')
+						E('p', {}, '系统安全项先落盘；LAN IP、WAN 拨号、运行模式与 Wi-Fi 密码走 LuCI 原生 90 秒自动回滚通道——即使误改失联也会自动恢复。')
 					])
 				]));
 			} else if (step.id === 'system') {
@@ -702,45 +1090,76 @@ var instance = baseclass.extend({
 					E('div', { 'class': 'zwz-row' }, [ E('label', {}, '确认新密码'), pw2 ])
 				]));
 			} else if (step.id === 'uplink') {
-				var protoSel = E('select', { 'class': 'cbi-input-select' }, [
-					E('option', { 'value': 'dhcp', 'selected': draft.wan_proto === 'dhcp' ? 'selected' : null }, '自动获取 IP (DHCP)'),
-					E('option', { 'value': 'pppoe', 'selected': draft.wan_proto === 'pppoe' ? 'selected' : null }, '宽带拨号 (PPPoE)'),
-					E('option', { 'value': 'static', 'selected': draft.wan_proto === 'static' ? 'selected' : null }, '静态 IP (Static)')
-				]);
-				var extraBox = E('div', { 'class': 'zwz-subform' });
+				var form = E('div', { 'class': 'zwz-form' });
+				if (draft.role === 'bypass' || draft.role === 'ap') {
+					var lgwInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': draft.lan_gateway, 'placeholder': '例如 192.168.1.1（上级主路由 IP）' });
+					var ldnsInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': draft.lan_dns, 'placeholder': '例如 192.168.1.1 或 223.5.5.5（留空清除）' });
+					lgwInp.addEventListener('input', function() {
+						draft.lan_gateway = lgwInp.value.trim();
+						if (!draft.lan_dns && validIpv4(draft.lan_gateway)) {
+							draft.lan_dns = draft.lan_gateway;
+							ldnsInp.value = draft.lan_dns;
+						}
+						refreshTopo();
+					});
+					ldnsInp.addEventListener('input', function() { draft.lan_dns = ldnsInp.value.trim(); refreshTopo(); });
+					form.appendChild(E('div', { 'class': 'zwz-card' }, [
+						E('h4', {}, draft.role === 'ap' ? '纯无线 AP · 上级主路由回程' : '旁路由 / 网关 · 上级主路由指向'),
+						E('p', { 'class': 'zwz-hint' }, '将自动关闭 LAN DHCP 与 IPv6 RA/DHCPv6/NDP，避免与主路由抢占局域网网关。'),
+						E('div', { 'class': 'zwz-row' }, [ E('label', {}, '上级主路由网关 IPv4'), lgwInp ]),
+						E('div', { 'class': 'zwz-row' }, [ E('label', {}, '上游 DNS 服务器（可选，最多 3 个）'), ldnsInp ])
+					]));
+				} else {
+					var protoSel = E('select', { 'class': 'cbi-input-select' }, [
+						E('option', { 'value': 'dhcp', 'selected': draft.wan_proto === 'dhcp' ? 'selected' : null }, '自动获取 IP (DHCP)'),
+						E('option', { 'value': 'pppoe', 'selected': draft.wan_proto === 'pppoe' ? 'selected' : null }, '宽带拨号 (PPPoE)'),
+						E('option', { 'value': 'static', 'selected': draft.wan_proto === 'static' ? 'selected' : null }, '静态 IP (Static)')
+					]);
+					var extraBox = E('div', { 'class': 'zwz-subform' });
 
-				function paintWanExtra() {
-					extraBox.innerHTML = '';
-					if (draft.wan_proto === 'pppoe') {
-						var uInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': draft.wan_user, 'placeholder': '宽带账号' });
-						var pInp = E('input', { 'type': 'password', 'class': 'cbi-input-text', 'value': draft.wan_pass, 'placeholder': orig.wan.has_password ? '留空保持原宽带密码' : '宽带密码' });
-						uInp.addEventListener('input', function() { draft.wan_user = uInp.value.trim(); refreshTopo(); });
-						pInp.addEventListener('input', function() { draft.wan_pass = pInp.value; refreshTopo(); });
-						extraBox.appendChild(E('div', { 'class': 'zwz-row' }, [ E('label', {}, 'PPPoE 账号'), uInp ]));
-						extraBox.appendChild(E('div', { 'class': 'zwz-row' }, [ E('label', {}, 'PPPoE 密码'), pInp ]));
-					} else if (draft.wan_proto === 'static') {
-						var ipInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': draft.wan_ip, 'placeholder': '例如 192.168.1.2' });
-						var mkInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': draft.wan_mask });
-						var gwInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': draft.wan_gw, 'placeholder': '例如 192.168.1.1' });
-						ipInp.addEventListener('input', function() { draft.wan_ip = ipInp.value.trim(); refreshTopo(); });
-						mkInp.addEventListener('input', function() { draft.wan_mask = mkInp.value.trim(); refreshTopo(); });
-						gwInp.addEventListener('input', function() { draft.wan_gw = gwInp.value.trim(); refreshTopo(); });
-						extraBox.appendChild(E('div', { 'class': 'zwz-row' }, [ E('label', {}, '静态 IPv4 地址'), ipInp ]));
-						extraBox.appendChild(E('div', { 'class': 'zwz-row' }, [ E('label', {}, '子网掩码'), mkInp ]));
-						extraBox.appendChild(E('div', { 'class': 'zwz-row' }, [ E('label', {}, '默认网关'), gwInp ]));
+					function paintWanExtra() {
+						extraBox.innerHTML = '';
+						if (draft.wan_proto === 'pppoe') {
+							var uInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': draft.wan_user, 'placeholder': '宽带账号' });
+							var pInp = E('input', { 'type': 'password', 'class': 'cbi-input-text', 'value': draft.wan_pass, 'placeholder': orig.wan.has_password ? '留空保持原宽带密码' : '宽带密码' });
+							uInp.addEventListener('input', function() { draft.wan_user = uInp.value.trim(); refreshTopo(); });
+							pInp.addEventListener('input', function() { draft.wan_pass = pInp.value; refreshTopo(); });
+							extraBox.appendChild(E('div', { 'class': 'zwz-row' }, [ E('label', {}, 'PPPoE 账号'), uInp ]));
+							extraBox.appendChild(E('div', { 'class': 'zwz-row' }, [ E('label', {}, 'PPPoE 密码'), pInp ]));
+						} else if (draft.wan_proto === 'static') {
+							var ipInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': draft.wan_ip, 'placeholder': '例如 192.168.1.2' });
+							var mkInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': draft.wan_mask });
+							var gwInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': draft.wan_gw, 'placeholder': '例如 192.168.1.1' });
+							ipInp.addEventListener('input', function() { draft.wan_ip = ipInp.value.trim(); refreshTopo(); });
+							mkInp.addEventListener('input', function() { draft.wan_mask = mkInp.value.trim(); refreshTopo(); });
+							gwInp.addEventListener('input', function() { draft.wan_gw = gwInp.value.trim(); refreshTopo(); });
+							extraBox.appendChild(E('div', { 'class': 'zwz-row' }, [ E('label', {}, '静态 IPv4 地址'), ipInp ]));
+							extraBox.appendChild(E('div', { 'class': 'zwz-row' }, [ E('label', {}, '子网掩码'), mkInp ]));
+							extraBox.appendChild(E('div', { 'class': 'zwz-row' }, [ E('label', {}, '默认网关'), gwInp ]));
+						}
 					}
-				}
-				protoSel.addEventListener('change', function() {
-					draft.wan_proto = protoSel.value;
+					protoSel.addEventListener('change', function() {
+						draft.wan_proto = protoSel.value;
+						paintWanExtra();
+						refreshTopo();
+					});
 					paintWanExtra();
-					refreshTopo();
-				});
-				paintWanExtra();
 
-				var form = E('div', { 'class': 'zwz-form' }, [
-					E('div', { 'class': 'zwz-row' }, [ E('label', {}, '有线 WAN 上网方式'), protoSel ]),
-					extraBox
-				]);
+					var wdnsInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': draft.wan_dns, 'placeholder': '留空自动使用运营商 DNS（可填如 223.5.5.5 119.29.29.29）' });
+					wdnsInp.addEventListener('input', function() { draft.wan_dns = wdnsInp.value.trim(); refreshTopo(); });
+
+					var v6Sel = E('select', { 'class': 'cbi-input-select' }, [
+						E('option', { 'value': 'auto', 'selected': draft.ipv6_mode === 'auto' ? 'selected' : null }, '自动原生 IPv6 (DHCPv6 + RA · 推荐)'),
+						E('option', { 'value': 'relay', 'selected': draft.ipv6_mode === 'relay' ? 'selected' : null }, 'IPv6 中继模式 (Relay · 适合无前缀委派光猫)'),
+						E('option', { 'value': 'disabled', 'selected': draft.ipv6_mode === 'disabled' ? 'selected' : null }, '关闭 IPv6 (仅 IPv4)')
+					]);
+					v6Sel.addEventListener('change', function() { draft.ipv6_mode = v6Sel.value; refreshTopo(); });
+
+					form.appendChild(E('div', { 'class': 'zwz-row' }, [ E('label', {}, '有线 WAN 上网方式'), protoSel ]));
+					form.appendChild(extraBox);
+					form.appendChild(E('div', { 'class': 'zwz-row' }, [ E('label', {}, 'WAN 自定义 DNS（可选）'), wdnsInp ]));
+					form.appendChild(E('div', { 'class': 'zwz-row' }, [ E('label', {}, 'IPv6 分配策略'), v6Sel ]));
+				}
 
 				if (orig.capabilities.modem) {
 					var autoCb = E('input', { 'type': 'checkbox', 'checked': draft.modem_auto_apn ? 'checked' : null });
@@ -774,8 +1193,10 @@ var instance = baseclass.extend({
 								return;
 							}
 							setError('');
-							for (var j = 0; j < draft.wifi.length; j++)
-								draft.wifi[j].new_key = draft.unified_wifi_key;
+							for (var j = 0; j < draft.wifi.length; j++) {
+								if (draft.wifi[j].encryption !== 'none')
+									draft.wifi[j].new_key = draft.unified_wifi_key;
+							}
 							renderStep();
 						}
 					}, '同步密码');
@@ -783,30 +1204,92 @@ var instance = baseclass.extend({
 
 					draft.wifi.forEach(function(w) {
 						var sInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'maxlength': '32', 'value': w.ssid });
-						var kInp = E('input', { 'type': 'password', 'class': 'cbi-input-text', 'maxlength': '63', 'autocomplete': 'new-password', 'value': w.new_key, 'placeholder': w.has_key ? '留空保持原无线密码不变' : '设置新密码（8–63 位）' });
+						var encOpts = ENCRYPTION_OPTS.slice();
+						if (w.encryption && !encOpts.some(function(e) { return e.value === w.encryption; }))
+							encOpts.unshift({ value: w.encryption, label: '当前配置 (' + w.encryption + ')' });
+						var encSel = E('select', { 'class': 'cbi-input-select' }, encOpts.map(function(eo) {
+							return E('option', { 'value': eo.value, 'selected': w.encryption === eo.value ? 'selected' : null }, eo.label);
+						}));
+						var kInp = E('input', {
+							'type': 'password', 'class': 'cbi-input-text', 'maxlength': '63', 'autocomplete': 'new-password',
+							'value': w.new_key,
+							'disabled': w.encryption === 'none' ? 'disabled' : null,
+							'placeholder': w.encryption === 'none' ? '开放网络无需密码' : (w.has_key ? '留空保持原无线密码不变' : '设置新密码（8–63 位）')
+						});
 						var enCb = E('input', { 'type': 'checkbox', 'checked': !w.disabled ? 'checked' : null });
 						var hdCb = E('input', { 'type': 'checkbox', 'checked': w.hidden ? 'checked' : null });
 						sInp.addEventListener('input', function() { w.ssid = sInp.value.trim(); refreshTopo(); });
+						encSel.addEventListener('change', function() {
+							w.encryption = encSel.value;
+							kInp.disabled = (w.encryption === 'none');
+							kInp.placeholder = w.encryption === 'none' ? '开放网络无需密码' : (w.has_key ? '留空保持原无线密码不变' : '设置新密码（8–63 位）');
+							refreshTopo();
+						});
 						kInp.addEventListener('input', function() { w.new_key = kInp.value; refreshTopo(); });
 						enCb.addEventListener('change', function() { w.disabled = !enCb.checked; refreshTopo(); });
 						hdCb.addEventListener('change', function() { w.hidden = !!hdCb.checked; refreshTopo(); });
 
-						formW.appendChild(E('div', { 'class': 'zwz-card' }, [
+						var cardChildren = [
 							E('h4', {}, w.band + ' · ' + w.device),
 							E('div', { 'class': 'zwz-row' }, [ E('label', {}, 'Wi-Fi 名称 (SSID)'), sInp ]),
+							E('div', { 'class': 'zwz-row' }, [ E('label', {}, '加密方式'), encSel ]),
 							E('div', { 'class': 'zwz-row' }, [ E('label', {}, '无线密码'), kInp ]),
 							E('div', { 'class': 'zwz-switches' }, [
 								E('label', { 'class': 'cbi-checkbox' }, [ enCb, E('span', {}, '启用射频') ]),
 								E('label', { 'class': 'cbi-checkbox' }, [ hdCb, E('span', {}, '隐藏 SSID') ])
 							])
-						]));
+						];
+
+						var radioObj = null;
+						for (var ri = 0; ri < draft.radios.length; ri++) {
+							if (draft.radios[ri].device === w.device) { radioObj = draft.radios[ri]; break; }
+						}
+						if (radioObj) {
+							var cOpts = COUNTRY_OPTS.slice();
+							if (radioObj.country && !cOpts.some(function(c) { return c.value === radioObj.country; }))
+								cOpts.unshift({ value: radioObj.country, label: radioObj.country });
+							if (!radioObj.country)
+								cOpts.unshift({ value: '', label: '保持默认' });
+							var cSel = E('select', { 'class': 'cbi-input-select' }, cOpts.map(function(co) {
+								return E('option', { 'value': co.value, 'selected': radioObj.country === co.value ? 'selected' : null }, co.label);
+							}));
+							cSel.addEventListener('change', function() { radioObj.country = cSel.value; refreshTopo(); });
+
+							var chBase = (CHANNEL_BY_BAND[radioObj.band_key] || [ 'auto' ]).slice();
+							if (radioObj.channel && chBase.indexOf(radioObj.channel) < 0) chBase.unshift(radioObj.channel);
+							var chSel = E('select', { 'class': 'cbi-input-select' }, chBase.map(function(ch) {
+								return E('option', { 'value': ch, 'selected': radioObj.channel === ch ? 'selected' : null }, ch === 'auto' ? '自动 (auto)' : ('信道 ' + ch));
+							}));
+							chSel.addEventListener('change', function() { radioObj.channel = chSel.value; refreshTopo(); });
+
+							var htBase = (HTMODE_BY_BAND[radioObj.band_key] || []).slice();
+							if (radioObj.htmode && htBase.indexOf(radioObj.htmode) < 0) htBase.unshift(radioObj.htmode);
+							if (!radioObj.htmode) htBase.unshift('');
+							var htSel = E('select', { 'class': 'cbi-input-select' }, htBase.map(function(ht) {
+								return E('option', { 'value': ht, 'selected': radioObj.htmode === ht ? 'selected' : null }, ht || '保持默认');
+							}));
+							htSel.addEventListener('change', function() { radioObj.htmode = htSel.value; refreshTopo(); });
+
+							cardChildren.push(E('div', { 'class': 'zwz-radio-grid' }, [
+								E('div', { 'class': 'zwz-row' }, [ E('label', {}, '国家码'), cSel ]),
+								E('div', { 'class': 'zwz-row' }, [ E('label', {}, '无线信道'), chSel ]),
+								E('div', { 'class': 'zwz-row' }, [ E('label', {}, '频宽 (HTMode)'), htSel ])
+							]));
+						}
+
+						formW.appendChild(E('div', { 'class': 'zwz-card' }, cardChildren));
 					});
 				}
 				stepBody.appendChild(formW);
 			} else if (step.id === 'lan') {
+				var isSec = (draft.role === 'bypass' || draft.role === 'ap');
 				var lip = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': draft.lan_ip });
 				var lmk = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': draft.lan_mask });
-				var dhcpCb = E('input', { 'type': 'checkbox', 'checked': draft.lan_dhcp ? 'checked' : null });
+				var dhcpCb = E('input', {
+					'type': 'checkbox',
+					'checked': (!isSec && draft.lan_dhcp) ? 'checked' : null,
+					'disabled': isSec ? 'disabled' : null
+				});
 				lip.addEventListener('input', function() { draft.lan_ip = lip.value.trim(); refreshTopo(); });
 				lmk.addEventListener('input', function() { draft.lan_mask = lmk.value.trim(); refreshTopo(); });
 				dhcpCb.addEventListener('change', function() { draft.lan_dhcp = !!dhcpCb.checked; refreshTopo(); });
@@ -814,7 +1297,7 @@ var instance = baseclass.extend({
 				var formL = E('div', { 'class': 'zwz-form' }, [
 					E('div', { 'class': 'zwz-row' }, [ E('label', {}, 'LAN 管理 IPv4'), lip ]),
 					E('div', { 'class': 'zwz-row' }, [ E('label', {}, '子网掩码'), lmk ]),
-					E('label', { 'class': 'cbi-checkbox' }, [ dhcpCb, E('span', {}, '启用 LAN DHCP 地址分配服务') ])
+					E('label', { 'class': 'cbi-checkbox' }, [ dhcpCb, E('span', {}, isSec ? '旁路由 / AP 模式已自动关闭 LAN DHCP 与 IPv6 RA' : '启用 LAN DHCP 地址分配服务（关闭时将自动停用 IPv6 RA/DHCPv6）') ])
 				]);
 
 				if (orig.capabilities.led) {
@@ -893,23 +1376,9 @@ var instance = baseclass.extend({
 					return;
 				}
 
-				/* Track A second: LuCI native 90s rollback apply */
+				/* Track A second: LuCI native 90s rollback apply (event-gated onComplete) */
 				if (applyBtn) applyBtn.textContent = '正在提交轨道 A（90s 回滚保护）…';
-				var cfgs = [];
-				plan.netOps.forEach(function(op) {
-					if (cfgs.indexOf(op.cfg) < 0) cfgs.push(op.cfg);
-				});
-				return Promise.all(cfgs.map(function(c) { return uci.load(c); })).then(function() {
-					plan.netOps.forEach(function(op) {
-						uci.set(op.cfg, op.sec, op.opt, op.val);
-					});
-					return uci.save();
-				}).then(function() {
-					self._busy = false;
-					self.close();
-					if (typeof opts.onComplete === 'function') opts.onComplete();
-					return ui.changes.apply(true);
-				});
+				return self._applyTrackA(plan.netOps, opts);
 			}).catch(function(err) {
 				self._busy = false;
 				if (applyBtn) {
