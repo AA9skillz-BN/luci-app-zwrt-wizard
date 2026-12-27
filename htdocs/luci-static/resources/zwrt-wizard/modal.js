@@ -941,8 +941,6 @@ var instance = baseclass.extend({
 				if (draft.role === 'bypass' || draft.role === 'ap') {
 					if (!validIpv4(draft.lan_gateway))
 						return '旁路由 / AP 模式下必须填写合法的上级主路由网关 IPv4';
-					if (draft.lan_gateway === draft.lan_ip)
-						return '上级主路由网关不能与本机 LAN IP 相同';
 					var ldns = parseDnsList(draft.lan_dns);
 					if (ldns.length > 3 || ldns.some(function(x) { return !validIpToken(x); }))
 						return 'LAN 上游 DNS 格式无效（最多 3 个合法 IPv4/IPv6，空格或逗号分隔）';
@@ -1094,18 +1092,27 @@ var instance = baseclass.extend({
 				if (draft.role === 'bypass' || draft.role === 'ap') {
 					var lgwInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': draft.lan_gateway, 'placeholder': '例如 192.168.1.1（上级主路由 IP）' });
 					var ldnsInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': draft.lan_dns, 'placeholder': '例如 192.168.1.1 或 223.5.5.5（留空清除）' });
+					var lanDnsHint = E('p', { 'class': 'zwz-hint' },
+						'将自动关闭 LAN DHCP 与 IPv6 RA/DHCPv6/NDP，避免与主路由抢占局域网网关。若上级网关与当前 LAN IP（' +
+						draft.lan_ip + '）相同，请在「局域网与硬件」步骤中为本机分配同网段新 IP。');
 					lgwInp.addEventListener('input', function() {
+						var prevGw = draft.lan_gateway;
 						draft.lan_gateway = lgwInp.value.trim();
-						if (!draft.lan_dns && validIpv4(draft.lan_gateway)) {
+						if ((!draft.lan_dns || draft.lan_dns === prevGw || draft._lanDnsAuto) && validIpv4(draft.lan_gateway)) {
 							draft.lan_dns = draft.lan_gateway;
+							draft._lanDnsAuto = true;
 							ldnsInp.value = draft.lan_dns;
 						}
 						refreshTopo();
 					});
-					ldnsInp.addEventListener('input', function() { draft.lan_dns = ldnsInp.value.trim(); refreshTopo(); });
+					ldnsInp.addEventListener('input', function() {
+						draft.lan_dns = ldnsInp.value.trim();
+						draft._lanDnsAuto = false;
+						refreshTopo();
+					});
 					form.appendChild(E('div', { 'class': 'zwz-card' }, [
 						E('h4', {}, draft.role === 'ap' ? '纯无线 AP · 上级主路由回程' : '旁路由 / 网关 · 上级主路由指向'),
-						E('p', { 'class': 'zwz-hint' }, '将自动关闭 LAN DHCP 与 IPv6 RA/DHCPv6/NDP，避免与主路由抢占局域网网关。'),
+						lanDnsHint,
 						E('div', { 'class': 'zwz-row' }, [ E('label', {}, '上级主路由网关 IPv4'), lgwInp ]),
 						E('div', { 'class': 'zwz-row' }, [ E('label', {}, '上游 DNS 服务器（可选，最多 3 个）'), ldnsInp ])
 					]));
@@ -1354,6 +1361,10 @@ var instance = baseclass.extend({
 
 		function applyAll() {
 			if (self._busy) return;
+			for (var si = 1; si < STEPS.length - 1; si++) {
+				var ve = validateStep(si);
+				if (ve) { setError(ve); return; }
+			}
 			self._busy = true;
 			setError('');
 			var plan = buildPlan(orig, draft);

@@ -560,6 +560,45 @@ assert.ok(bypassSvg.includes('192.168.10.1') && bypassSvg.includes('旁路由') 
   global.document.dispatchEvent({{ type: 'uci-applied' }});
   global.document.dispatchEvent({{ type: 'uci-applied' }});
   assert.strictEqual(doneCount, 1, 'onComplete fires once on uci-applied');
+
+  // 7) Review fix (Important #1 & Minor #3): bypass/ap Step 3 uplink must NOT deadlock when lan_gateway === default lan_ip,
+  // and typing 192.168.1.1 -> 192.168.1.10 must keep updating auto-filled lan_dns until manually edited.
+  const findAll = (root, pred, out = []) => {{
+    if (!root) return out;
+    if (pred(root)) out.push(root);
+    for (const c of (root.children || [])) findAll(c, pred, out);
+    return out;
+  }};
+  await mod.open({{}});
+  const roleBtns = findAll(global.document.body, n => n.attrs && String(n.attrs['class'] || '').includes('zwz-role-btn'));
+  assert.ok(roleBtns.length >= 3, 'expected 3 role buttons');
+  roleBtns[1].dispatch('click'); // select bypass
+  const goStep = (idx) => {{
+    const btn = findAll(global.document.body, n => n.attrs && String(n.attrs['data-idx']) === String(idx))[0];
+    assert.ok(btn, 'missing step button ' + idx);
+    btn.dispatch('click');
+  }};
+  goStep(2); // jump to uplink
+  const inputs = findAll(global.document.body, n => n.tagName === 'INPUT');
+  const lgwInp = inputs[0];
+  const ldnsInp = inputs[1];
+  // Type 192.168.1.1 then extend to 192.168.1.10 -> auto-filled lan_dns must track 192.168.1.10
+  lgwInp.value = '192.168.1.1'; lgwInp.dispatch('input');
+  assert.strictEqual(ldnsInp.value, '192.168.1.1');
+  lgwInp.value = '192.168.1.10'; lgwInp.dispatch('input');
+  assert.strictEqual(ldnsInp.value, '192.168.1.10', 'auto-filled lan_dns must not lock on 192.168.1.1');
+  // Manual edit freezes auto-fill
+  ldnsInp.value = '223.5.5.5'; ldnsInp.dispatch('input');
+  lgwInp.value = '192.168.10.1'; lgwInp.dispatch('input'); // equals default orig lan_ip!
+  assert.strictEqual(ldnsInp.value, '223.5.5.5', 'manual lan_dns must not be overwritten');
+  // Advancing from Step 2 (uplink) to Step 4 (lan) MUST succeed even though lan_gateway === default lan_ip
+  goStep(4);
+  const titleAfter = findAll(global.document.body, n => n.attrs && n.attrs['data-zwz'] === 'title')[0];
+  assert.ok(titleAfter && titleAfter.textContent.includes('局域网'), 'uplink must allow advancing to LAN step to change lan_ip, got: ' + (titleAfter && titleAfter.textContent));
+  // On Step 4 (lan), attempting to advance to Step 5 (confirm) while lan_ip === lan_gateway MUST block
+  goStep(5);
+  const errEl = findAll(global.document.body, n => n.attrs && String(n.attrs['class'] || '').includes('zwz-err'))[0];
+  assert.ok(errEl && !errEl.hidden && errEl.textContent.includes('冲突'), 'LAN step must block lan_ip === lan_gateway conflict');
   console.log('wizard-v120-ok');
 }})().catch(err => {{ console.error(err); process.exit(1); }});
 """
